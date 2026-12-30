@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 
+	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/dep"
 	"github.com/github/gh-actions-lock/internal/lockfile"
 	"github.com/github/gh-actions-lock/internal/workflowfile"
@@ -18,6 +20,8 @@ import (
 type CommitOptions struct {
 	// OnProgress is called at each phase boundary. Nil means no progress.
 	OnProgress func(phase string)
+	// SkipNewWorkflowEntries forces the Commit phase to skip workflows with no existing lockfile entry.
+	SkipNewWorkflowEntries bool
 }
 
 // Commit writes a planned Record to disk: rewrites workflow files and
@@ -29,8 +33,21 @@ func Commit(ctx context.Context, rec *Record, store *lockfile.State, copts *Comm
 	if copts != nil && copts.OnProgress != nil {
 		progress = copts.OnProgress
 	}
+	rec.Workflows = committedWorkflows(rec, store, copts)
+	if err := validateRequiredRewrites(rec.Workflows); err != nil {
+		return err
+	}
 
-	// Phase 1: Rewrite workflow files (uses: line changes).
+	// Phase 1: Update lockfile entries in memory. It runs before any file is
+	// rewritten, so an entry the lockfile refuses leaves every file as it was.
+	if len(rec.Workflows) > 0 {
+		progress("Updating lockfile")
+	}
+	if err := updateLockfile(ctx, rec, rec.Workflows, store); err != nil {
+		return err
+	}
+
+	// Phase 2: Rewrite workflow files (uses: line changes).
 	if len(rec.Workflows) > 0 {
 		progress("Rewriting workflows")
 	}
@@ -52,24 +69,59 @@ func Commit(ctx context.Context, rec *Record, store *lockfile.State, copts *Comm
 		return err
 	}
 
-	// Action files can be shared by several workflows, so merge their
-	// rewrites and write each file once, serially.
-	if err := rewriteSelfActionFiles(rec.Workflows); err != nil {
-		return err
+	// Phase 3: Persist lockfile to disk.
+	if err := store.Save(); err != nil {
+		return fmt.Errorf("saving lockfile: %w", err)
 	}
 
-	// Phase 2: Update lockfile entries for each scanned workflow.
-	pinnedByWorkflow := groupPinnedByWorkflow(rec)
-	if len(rec.Workflows) > 0 {
-		progress("Updating lockfile")
+	return nil
+}
+
+// committedWorkflows are the planned workflows Commit writes.
+func committedWorkflows(rec *Record, store *lockfile.State, copts *CommitOptions) []WorkflowPlan {
+	if copts == nil || !copts.SkipNewWorkflowEntries {
+		return rec.Workflows
 	}
+	var workflows []WorkflowPlan
 	for _, wp := range rec.Workflows {
+		if store.HasWorkflow(workflowfile.KeyFromPath(wp.Path)) {
+			workflows = append(workflows, wp)
+		}
+	}
+	return workflows
+}
+
+// updateLockfile applies rec's entry repairs for the workflows it writes,
+// then sets each of those workflows' entries in store.
+func updateLockfile(ctx context.Context, rec *Record, workflows []WorkflowPlan, store *lockfile.State) error {
+	written := make(map[string]bool, len(workflows))
+	for _, wp := range workflows {
+		written[wp.Path] = true
+	}
+	for _, r := range rec.EntryRepairs {
+		if !slices.ContainsFunc(r.Workflows, func(p string) bool { return written[p] }) {
+			continue
+		}
+		if err := store.SetEntryRef(r.Key, r.Ref); err != nil {
+			return fmt.Errorf("updating lockfile: %w", err)
+		}
+	}
+	writtenKeys := make(map[string]bool, len(workflows))
+	for _, wp := range workflows {
+		writtenKeys[workflowfile.KeyFromPath(wp.Path)] = true
+	}
+	var unwritten []string
+	for _, wf := range store.WorkflowKeys() {
+		if !writtenKeys[wf] {
+			unwritten = append(unwritten, wf)
+		}
+	}
+	store.KeepEdges(unwritten)
+	pinnedByWorkflow := groupPinnedByWorkflow(rec)
+	for _, wp := range workflows {
 		wfPath := wp.Path
 		wfKey := workflowfile.KeyFromPath(wfPath)
 		deps := pinnedByWorkflow[wfPath]
-		if len(deps) == 0 && !store.HasWorkflow(wfKey) {
-			continue
-		}
 		parentMap := buildParentMap(rec, wfPath)
 		directKeys := buildDirectKeys(rec, wfPath)
 		deps = retainUnresolvablePins(rec, store, wfPath, deps, directKeys)
@@ -77,13 +129,34 @@ func Commit(ctx context.Context, rec *Record, store *lockfile.State, copts *Comm
 			return fmt.Errorf("updating lockfile for %s: %w", wfPath, err)
 		}
 	}
-
-	// Phase 3: Persist lockfile to disk.
-	if err := store.Save(); err != nil {
-		return fmt.Errorf("saving lockfile: %w", err)
+	// A written workflow's closure can reach entries it shares with
+	// workflows this run doesn't write, so check each one whole.
+	f := store.File()
+	all := func(parserlock.Pin, parserlock.Action) bool { return true }
+	for _, wp := range workflows {
+		if faults := lockfile.GraphFaults(f, workflowfile.KeyFromPath(wp.Path), all); len(faults) > 0 {
+			return fmt.Errorf("refusing to write %s: its lock graph is incomplete: %s; run `gh actions-lock --relock` to rebuild it", wp.Path, faults[0])
+		}
+		if cycle := lockfile.UsesCycle(f, workflowfile.KeyFromPath(wp.Path)); cycle != nil {
+			return fmt.Errorf("refusing to write %s: %s; the lockfile can't record actions that use each other, so pin one of them to a different commit", wp.Path, describeCycle(cycle))
+		}
 	}
-
 	return nil
+}
+
+// describeCycle spells a cycle as "a uses b, which uses c, which uses a".
+func describeCycle(cycle []string) string {
+	var b strings.Builder
+	b.WriteString(cycle[0])
+	for i, key := range cycle[1:] {
+		if i == 0 {
+			b.WriteString(" uses ")
+		} else {
+			b.WriteString(", which uses ")
+		}
+		b.WriteString(key)
+	}
+	return b.String()
 }
 
 func rewriteWorkflow(wp WorkflowPlan) error {
@@ -106,42 +179,6 @@ func rewriteWorkflow(wp WorkflowPlan) error {
 	return os.WriteFile(wp.Path, content, 0o644)
 }
 
-// rewriteSelfActionFiles applies each workflow's rewrites to the in-repo
-// action files it reaches via `$/…`.
-func rewriteSelfActionFiles(plans []WorkflowPlan) error {
-	merged := make(map[string]map[string]string)
-	for _, wp := range plans {
-		if len(wp.Rewrites) == 0 {
-			continue
-		}
-		for _, path := range wp.SelfActionFiles {
-			if merged[path] == nil {
-				merged[path] = make(map[string]string)
-			}
-			for oldUses, newUses := range wp.Rewrites {
-				merged[path][oldUses] = newUses
-			}
-		}
-	}
-	for path, rewrites := range merged {
-		wf, err := workflowfile.Load(path)
-		if err != nil {
-			return fmt.Errorf("loading %s: %w", path, err)
-		}
-		content, changed, err := wf.RewriteActionRefs(rewrites)
-		if err != nil {
-			return fmt.Errorf("rewriting %s: %w", path, err)
-		}
-		if changed == 0 || bytes.Equal(content, wf.Content) {
-			continue
-		}
-		if err := os.WriteFile(path, content, 0o644); err != nil {
-			return fmt.Errorf("writing %s: %w", path, err)
-		}
-	}
-	return nil
-}
-
 func isPinOrVerified(r Resolution) bool {
 	return r == Pinned || r == Verified
 }
@@ -154,12 +191,15 @@ func groupPinnedByWorkflow(rec *Record) map[string][]dep.Dependency {
 		}
 		for _, wf := range e.Workflows {
 			result[wf] = append(result[wf], dep.Dependency{
+				Hostname:    e.Hostname,
 				NWO:         e.NWO,
 				Ref:         e.Ref,
 				SHA:         e.SHA,
 				OriginalRef: e.AutoFixedRef,
+				RenamedFrom: e.RenamedFrom,
 				Branch:      e.OnBranch,
 				Tag:         e.Tag,
+				FromLock:    e.FromLock,
 			})
 		}
 	}
@@ -236,4 +276,26 @@ func buildDirectKeys(rec *Record, wfPath string) map[string]bool {
 		}
 	}
 	return keys
+}
+
+func validateRequiredRewrites(plans []WorkflowPlan) error {
+	for _, wp := range plans {
+		if len(wp.RequiredRewrites) == 0 {
+			continue
+		}
+		wf, err := workflowfile.Load(wp.Path)
+		if err != nil {
+			return fmt.Errorf("validating required rewrites in %s: %w", wp.Path, err)
+		}
+		found, err := wf.ValidateRequiredActionRefRewrites(wp.RequiredRewrites)
+		if err != nil {
+			return fmt.Errorf("validating required rewrites in %s: %w", wp.Path, err)
+		}
+		for oldUse := range wp.RequiredRewrites {
+			if found[oldUse] == 0 {
+				return fmt.Errorf("required action rewrite for %s was not found in writable workflow sources", oldUse)
+			}
+		}
+	}
+	return nil
 }

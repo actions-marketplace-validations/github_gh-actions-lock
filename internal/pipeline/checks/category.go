@@ -11,6 +11,12 @@ const (
 	// NotPinned means the workflow has action refs but no
 	// corresponding dependencies entry in the lockfile.
 	NotPinned Category = "not-pinned"
+	// MissingRef means a `uses:` ref (tag, branch, or commit) does not exist
+	// upstream, so there is nothing to pin. Only a source change fixes it.
+	MissingRef Category = "ref-missing"
+	// InvalidWorkflow means a workflow file failed to load, so none of its
+	// actions could be checked.
+	InvalidWorkflow Category = "invalid-workflow"
 	// ShaAsRef means a dependency is pinned to a bare SHA with no
 	// human-readable tag ref alongside it.
 	ShaAsRef Category = "sha-as-ref"
@@ -20,8 +26,14 @@ const (
 	// RefMoved means the upstream tag now resolves to a different
 	// SHA than what the lockfile has recorded.
 	RefMoved Category = "ref-moved"
-	// Stale means the pinned SHA no longer matches what the ref
-	// resolves to today.
+	// TagCommitMismatch means a lock entry keyed by an exact release tag
+	// (v4.2.1) locks an older commit in the tag's history rather than the
+	// commit the tag points at. An exact tag names one commit, so the
+	// publisher re-pointed it, or the lockfile was edited to roll it back.
+	// Floating refs (v4, main) are sticky and report ref-moved instead.
+	TagCommitMismatch Category = "tag-commit-mismatch"
+	// Stale means the lockfile pins a dependency for a workflow that no
+	// uses: in that workflow references.
 	Stale Category = "stale"
 	// MisleadingSHA means a ref looks like a SHA but resolves to a
 	// different commit.
@@ -33,22 +45,32 @@ const (
 	// entry was tampered with. The check can't distinguish those, so it
 	// fails closed without asserting an attack.
 	UnreachablePin Category = "unreachable-pin"
+	// RepoRenamed means a locked dependency's repository was renamed or
+	// transferred but kept its repo ID. The runner follows the redirect;
+	// fix mode rewrites `uses:` to the new name and keeps the locked commit.
+	// Inside a remote composite the pin keeps the name the composite uses.
+	RepoRenamed Category = "repo-renamed"
+	// RepoReplaced means a locked dependency's name resolves to a different
+	// repo ID. The runner rejects the pin, and re-locking under the old name
+	// cannot fix it.
+	RepoReplaced Category = "repo-replaced"
+	// RepoUnavailable means a locked dependency's repository returned 404.
+	// That covers both deleted repositories and ones the token can't see.
+	RepoUnavailable Category = "repo-unavailable"
 	// Valid means the dependency is pinned and verified.
 	Valid Category = "valid"
 	// RunOnly means the workflow has no action refs (only run:
 	// steps), so pinning is not applicable.
 	RunOnly Category = "run-only"
-	// AncestryUnknown means the Compare API couldn't decide whether
-	// the pinned SHA is in the ref's history (typically rate-limited
-	// or transient error). Non-blocking diagnostic: we know the SHAs
-	// differ but can't classify the move as benign-but-known
-	// (ref-moved) vs. tampered (unreachable-pin).
+	// AncestryUnknown means the Compare API didn't answer whether the
+	// pinned SHA is in the ref's history (an outage or rate limit). We
+	// know the SHAs differ but can't classify the move as benign-but-known
+	// (ref-moved) vs. tampered (unreachable-pin), so it blocks as a
+	// retryable error.
 	AncestryUnknown Category = "ancestry-unknown"
-	// ReachabilityUnknown means branch_commits couldn't decide
-	// whether the pinned SHA is still reachable from any branch in
-	// the upstream repo (resolver failure, GraphQL rate limit, etc).
-	// Non-blocking diagnostic: surfaced so consumers can retry rather
-	// than treating the dep as verified.
+	// ReachabilityUnknown means GitHub didn't answer whether a pin is
+	// still valid (an outage or rate limit). It blocks as a retryable
+	// error rather than treating the dep as verified.
 	ReachabilityUnknown Category = "reachability-unknown"
 	// OnboardingRequired means a `check --no-onboard` run encountered a
 	// workflow (or an action within one) that has no existing entry in the
@@ -62,10 +84,9 @@ const (
 	// tags (v4.2.1) each resolve to exactly one commit, making the lock
 	// comment durable across re-pins.
 	VersionRef Category = "version-ref"
-	// LocalAction means the workflow uses at least one local path action
-	// (uses: ./some-path). Lockfile onboarding is not supported for
-	// workflows that reference local actions — the entire workflow is
-	// skipped.
+	// LocalAction is a non-blocking warning for a local `./…` action. It
+	// names the runner workspace, so it is never followed or locked, and its
+	// own dependencies are not covered by the lockfile.
 	LocalAction Category = "local-action"
 	// StaleWorkflow is an informational, repo-level notice: the lockfile
 	// records a workflow entry whose file no longer exists on disk. On a
@@ -81,23 +102,28 @@ const (
 	// target cannot be inspected. This includes a forbidden `@ref` suffix.
 	InvalidSelfRepositoryRef Category = "invalid-self-repository-ref"
 	// FreshTag is an informational, non-blocking security nudge: an action was
-	// pinned to a tag released less than the freshness window (3 days) ago and
-	// no Dependabot cooldown is configured. Surfaced so operators know they
-	// locked a very recent release and can configure a cooldown if they'd
-	// rather let fresh releases settle.
+	// pinned to a tag younger than its configured cooldown, or than 3 days when
+	// none is configured. Cooldown does not filter what gets pinned, so this
+	// is how operators learn they locked a very recent release.
 	FreshTag Category = "fresh-tag"
 	// CooldownConfigIgnored is an informational, non-blocking notice that the
 	// repository's Dependabot cooldown block sets keys this tool does not yet
 	// honor (e.g. semver-*-days or include/exclude). Surfaced so the ignored
 	// configuration is never silent.
 	CooldownConfigIgnored Category = "cooldown-config-ignored"
+	// IncompleteLockfile means a locked action's manifest at its locked
+	// commit doesn't match its lockfile entry: it uses an action the entry
+	// doesn't record, or it is missing. A plain run doesn't repair it.
+	IncompleteLockfile Category = "incomplete-lockfile"
+	// ContainerImage is a non-blocking warning: a workflow runs a container
+	// image by tag, which the lockfile can't pin. It never changes validity.
+	ContainerImage Category = "container-image"
 )
 
 // IsInconclusive reports whether c represents a diagnostic that
-// couldn't reach a verdict (network/rate-limit fallback). These are
-// surfaced as warnings but are not blocking: consumers (e.g.
+// couldn't reach a verdict (network/rate-limit fallback). Consumers (e.g.
 // Dependabot FindingMapper) treat them as "scan inconclusive, retry"
-// rather than "lockfile is bad".
+// rather than "lockfile is bad"; Finding.Retryable says the same in JSON.
 func (c Category) IsInconclusive() bool {
 	switch c {
 	case AncestryUnknown, ReachabilityUnknown:

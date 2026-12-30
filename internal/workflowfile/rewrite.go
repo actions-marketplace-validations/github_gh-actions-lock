@@ -6,11 +6,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"gopkg.in/yaml.v3"
 )
 
-// RewriteActionRefs rewrites targeted uses: refs in the original workflow
-// content while preserving the surrounding formatting and comments.
+// RewriteActionRefs rewrites targeted step-level uses: refs in the original
+// workflow content while preserving the surrounding formatting and comments.
+// Reusable workflow calls (jobs.<id>.uses) are never rewritten: the lockfile
+// doesn't lock them, so their written ref is their only pin.
 func (f *File) RewriteActionRefs(replacements map[string]string) ([]byte, int, error) {
 	if len(replacements) == 0 {
 		return append([]byte(nil), f.Content...), 0, nil
@@ -18,9 +21,13 @@ func (f *File) RewriteActionRefs(replacements map[string]string) ([]byte, int, e
 
 	lines := strings.Split(string(f.Content), "\n")
 	changed := 0
+	steps := stepUsesNodes(&f.root)
 
 	walkYAMLNodes(&f.root, func(keyNode, valueNode *yaml.Node) {
 		if keyNode == nil || valueNode == nil || keyNode.Value != "uses" || valueNode.Kind != yaml.ScalarNode {
+			return
+		}
+		if !steps[valueNode] {
 			return
 		}
 		// Skip aliases / nodes that came from anchors. Replacing one
@@ -30,12 +37,7 @@ func (f *File) RewriteActionRefs(replacements map[string]string) ([]byte, int, e
 		}
 
 		oldValue := strings.TrimSpace(valueNode.Value)
-		newValue, ok := replacements[oldValue]
-		if !ok {
-			// Sub-path actions: uses: owner/repo/path@ref should match
-			// a rewrite keyed on owner/repo@ref (NWO-level granularity).
-			newValue, ok = subpathRewriteLookup(oldValue, replacements)
-		}
+		newValue, ok := LookupRewrite(oldValue, replacements)
 		if !ok || newValue == "" || newValue == oldValue {
 			return
 		}
@@ -77,6 +79,64 @@ func (f *File) RewriteActionRefs(replacements map[string]string) ([]byte, int, e
 	return []byte(strings.Join(lines, "\n")), changed, nil
 }
 
+// ValidateRequiredActionRefRewrites rejects replacements that cannot be
+// applied without changing every alias of an anchored scalar.
+func (f *File) ValidateRequiredActionRefRewrites(replacements map[string]string) (map[string]int, error) {
+	matches := make(map[string]int)
+	blocked := ""
+	steps := stepUsesNodes(&f.root)
+	var walk func(*yaml.Node, bool, int)
+	walk = func(node *yaml.Node, anchored bool, depth int) {
+		if node == nil || depth > maxYAMLWalkDepth {
+			return
+		}
+		anchored = anchored || node.Anchor != "" || node.Kind == yaml.AliasNode
+		switch node.Kind {
+		case yaml.DocumentNode, yaml.SequenceNode:
+			for _, child := range node.Content {
+				walk(child, anchored, depth+1)
+			}
+		case yaml.MappingNode:
+			for i := 0; i < len(node.Content)-1; i += 2 {
+				keyNode := node.Content[i]
+				valueNode := node.Content[i+1]
+				if keyNode.Value == "uses" && steps[valueNode] {
+					target := valueNode
+					if valueNode.Kind == yaml.AliasNode && valueNode.Alias != nil {
+						target = valueNode.Alias
+					}
+					if target.Kind == yaml.ScalarNode {
+						oldValue := strings.TrimSpace(target.Value)
+						if _, ok := replacements[oldValue]; ok {
+							matches[oldValue]++
+							if anchored || valueNode.Kind == yaml.AliasNode || target.Anchor != "" {
+								blocked = oldValue
+							}
+						}
+					}
+				}
+				walk(valueNode, anchored, depth+1)
+			}
+		}
+	}
+	walk(&f.root, false, 0)
+	if blocked != "" {
+		return nil, fmt.Errorf("required action rewrite for %s cannot update an anchored or aliased `uses:` value", blocked)
+	}
+	_, changed, err := f.RewriteActionRefs(replacements)
+	if err != nil {
+		return nil, err
+	}
+	total := 0
+	for _, count := range matches {
+		total += count
+	}
+	if changed != total {
+		return nil, fmt.Errorf("required action rewrite matched %d `uses:` values but could update only %d", total, changed)
+	}
+	return matches, nil
+}
+
 // MigrateLocalActionsToSelfRepository rewrites same-repo `./…` composite action
 // references to the inherently-pinned `$/…` form. Only local paths that
 // resolve to an in-repo action file are rewritten — that in-repo existence is
@@ -93,7 +153,10 @@ func (f *File) MigrateLocalActionsToSelfRepository() ([]byte, int, error) {
 		return append([]byte(nil), f.Content...), 0, nil
 	}
 
-	repoRoot := findRepoRoot(f.Path)
+	repoRoot, err := findRepoRoot(f.Path)
+	if err != nil {
+		return append([]byte(nil), f.Content...), 0, err
+	}
 	replacements := make(map[string]string, len(scan.LocalPaths))
 	for _, localPath := range scan.LocalPaths {
 		if !localActionExists(repoRoot, localPath) {
@@ -143,6 +206,19 @@ func localActionExists(repoRoot, localPath string) bool {
 	return false
 }
 
+// LookupRewrite returns the replacement for a `uses:` value: an exact key,
+// else, for a sub-path action owner/repo/path@ref, a key owner/repo@ref.
+// The fallback applies only to values parserlock.ParseActionRef parses, so
+// a reusable workflow call never picks up an action's rewrite through it.
+// An exact key still matches any value, so planners must not key a rewrite
+// by a reusable workflow call unless it should be rewritten.
+func LookupRewrite(usesValue string, replacements map[string]string) (string, bool) {
+	if v, ok := replacements[usesValue]; ok {
+		return v, true
+	}
+	return subpathRewriteLookup(usesValue, replacements)
+}
+
 // subpathRewriteLookup handles sub-path actions like actions/cache/restore@ref.
 func subpathRewriteLookup(usesValue string, replacements map[string]string) (string, bool) {
 	atIdx := strings.LastIndex(usesValue, "@")
@@ -161,7 +237,7 @@ func subpathRewriteLookup(usesValue string, replacements map[string]string) (str
 
 	nwoKey := nwo + "@" + ref
 	newNWOValue, ok := replacements[nwoKey]
-	if !ok {
+	if !ok || parserlock.ParseActionRef(usesValue) == nil {
 		return "", false
 	}
 
@@ -181,4 +257,17 @@ func stripTrailingComment(tail string) string {
 		return tail
 	}
 	return strings.TrimRight(tail[:idx], " \t")
+}
+
+// UsesValues returns every scalar step-level `uses:` value in the file, as
+// written.
+func (f *File) UsesValues() []string {
+	var out []string
+	steps := stepUsesNodes(&f.root)
+	walkYAMLNodes(&f.root, func(keyNode, valueNode *yaml.Node) {
+		if keyNode != nil && valueNode != nil && keyNode.Value == "uses" && valueNode.Kind == yaml.ScalarNode && steps[valueNode] {
+			out = append(out, strings.TrimSpace(valueNode.Value))
+		}
+	})
+	return out
 }

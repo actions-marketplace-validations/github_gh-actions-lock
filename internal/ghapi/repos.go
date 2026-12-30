@@ -30,6 +30,10 @@ type TagEntry struct {
 // Paginates up to 3 pages (300 branches). Results are cached per owner/repo
 // and coalesced via singleflight.
 func (c *Client) ListBranches(ctx context.Context, owner, repo string) ([]BranchHead, error) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
 	key := ForRepo(owner, repo)
 	if cached, ok := c.branchListCache.Get(key); ok {
 		return cached, nil
@@ -40,7 +44,9 @@ func (c *Client) ListBranches(ctx context.Context, owner, repo string) ([]Branch
 			return cached, nil
 		}
 		var all []BranchHead
-		for page := 1; page <= 3; page++ {
+		// Every page: this listing runs only after the likely branches
+		// missed, and a commit on a later page is not an impostor.
+		for page := 1; ; page++ {
 			path := fmt.Sprintf("repos/%s/%s/branches?per_page=100&page=%d",
 				url.PathEscape(owner), url.PathEscape(repo), page)
 			var resp []struct {
@@ -58,7 +64,7 @@ func (c *Client) ListBranches(ctx context.Context, owner, repo string) ([]Branch
 					}
 					return anon, anonErr
 				}
-				return nil, fmt.Errorf("listing branches for %s/%s: %w", owner, repo, err)
+				return nil, fmt.Errorf("listing branches for %s/%s: %w", owner, repo, c.ssoErr(owner, err))
 			}
 			for _, b := range resp {
 				all = append(all, BranchHead{Name: b.Name, SHA: b.Commit.SHA, Protected: b.Protected})
@@ -79,6 +85,10 @@ func (c *Client) ListBranches(ctx context.Context, owner, repo string) ([]Branch
 // ListTags returns all tags with their commit SHAs for a repo (first page,
 // up to 100). Results are cached per owner/repo and coalesced via singleflight.
 func (c *Client) ListTags(ctx context.Context, owner, repo string) ([]TagEntry, error) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
 	key := ForRepo(owner, repo)
 	if cached, ok := c.tagListCache.Get(key); ok {
 		return cached, nil
@@ -109,7 +119,7 @@ func (c *Client) ListTags(ctx context.Context, owner, repo string) ([]TagEntry, 
 				c.tagListCache.Put(key, tags)
 				return result{tags: tags}, nil
 			}
-			return result{err: fmt.Errorf("listing tags for %s/%s: %w", owner, repo, err)}, nil
+			return result{err: fmt.Errorf("listing tags for %s/%s: %w", owner, repo, c.ssoErr(owner, err))}, nil
 		}
 		tags := make([]TagEntry, 0, len(resp))
 		for _, t := range resp {
@@ -122,10 +132,12 @@ func (c *Client) ListTags(ctx context.Context, owner, repo string) ([]TagEntry, 
 	return res.tags, res.err
 }
 
-// repoMeta is the subset of repos/{owner}/{repo} the tool needs: the default
-// branch, the numeric owner and repo IDs (lockfile write), and the visibility
-// and last-push time (tag freshness/immutability checks).
+// repoMeta is the subset of repos/{owner}/{repo} the tool needs: the
+// canonical name (transfer detection), the default branch, the numeric owner
+// and repo IDs (lockfile write), and the visibility and last-push time (tag
+// freshness/immutability checks).
 type repoMeta struct {
+	FullName      string
 	DefaultBranch string
 	OwnerID       int64
 	RepoID        int64
@@ -141,6 +153,10 @@ type repoMeta struct {
 // match/error, and a coalesced caller's cancellation must not abort the shared
 // fetch for the others waiting on it.
 func (c *Client) repoMetadata(ctx context.Context, owner, repo string) (repoMeta, error) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return repoMeta{}, err
+	}
 	key := ForRepo(owner, repo)
 	if m, ok := c.repoMetaCache.Get(key); ok {
 		return m, nil
@@ -150,6 +166,7 @@ func (c *Client) repoMetadata(ctx context.Context, owner, repo string) (repoMeta
 			return m, nil
 		}
 		var resp struct {
+			FullName      string `json:"full_name"`
 			DefaultBranch string `json:"default_branch"`
 			Visibility    string `json:"visibility"`
 			PushedAt      string `json:"pushed_at"`
@@ -159,16 +176,21 @@ func (c *Client) repoMetadata(ctx context.Context, owner, repo string) (repoMeta
 			} `json:"owner"`
 		}
 		path := fmt.Sprintf("repos/%s/%s", url.PathEscape(owner), url.PathEscape(repo))
-		if err := c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		if c.restOnly {
+			if err := c.anonGet(ctx, path, &resp); err != nil {
+				return repoMeta{}, fmt.Errorf("fetching %s: %w", path, err)
+			}
+		} else if err := c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp); err != nil {
 			if IsSAMLEnforcement(err) && c.SSOFallbackEligible(ctx, owner) {
 				if anonErr := c.anonGet(ctx, path, &resp); anonErr != nil {
 					return repoMeta{}, fmt.Errorf("anonymous fallback fetching %s: %w", path, anonErr)
 				}
 			} else {
-				return repoMeta{}, fmt.Errorf("fetching %s: %w", path, err)
+				return repoMeta{}, fmt.Errorf("fetching %s: %w", path, c.ssoErr(owner, err))
 			}
 		}
 		m := repoMeta{
+			FullName:      resp.FullName,
 			DefaultBranch: resp.DefaultBranch,
 			OwnerID:       resp.Owner.ID,
 			RepoID:        resp.ID,
@@ -199,6 +221,10 @@ func (c *Client) GetDefaultBranch(ctx context.Context, owner, repo string) strin
 // 300-branch cap. Results (including 404s) are cached and concurrent lookups
 // are coalesced via singleflight. Returns ok=false on any error.
 func (c *Client) GetBranchHead(ctx context.Context, owner, repo, name string) (BranchHead, bool) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return BranchHead{}, false
+	}
 	if name == "" {
 		return BranchHead{}, false
 	}
@@ -210,28 +236,15 @@ func (c *Client) GetBranchHead(ctx context.Context, owner, repo, name string) (B
 		if bh, ok := c.namedBranchCache.Get(key); ok {
 			return bh, nil
 		}
-		path := fmt.Sprintf("repos/%s/%s/git/ref/heads/%s",
-			url.PathEscape(owner), url.PathEscape(repo), escapeBranchPath(name))
-		var resp struct {
-			Ref    string `json:"ref"`
-			Object struct {
-				SHA  string `json:"sha"`
-				Type string `json:"type"`
-			} `json:"object"`
-		}
-		if err := c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp); err != nil {
-			var httpErr *api.HTTPError
-			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
-				c.namedBranchCache.Put(key, BranchHead{}) // negative cache
-			}
+		ref, found, err := c.gitRef(ctx, owner, repo, "refs/heads/"+name)
+		if err != nil {
 			return BranchHead{}, nil
 		}
-		// A prefix (non-exact) match returns an array, decoding to an empty
-		// object here; treat that as "not found" rather than guessing.
-		if resp.Object.SHA == "" {
+		if !found || ref.Object.SHA == "" {
+			c.namedBranchCache.Put(key, BranchHead{}) // negative cache
 			return BranchHead{}, nil
 		}
-		bh := BranchHead{Name: name, SHA: resp.Object.SHA}
+		bh := BranchHead{Name: name, SHA: ref.Object.SHA}
 		c.namedBranchCache.Put(key, bh)
 		return bh, nil
 	})
@@ -243,6 +256,10 @@ func (c *Client) GetBranchHead(ctx context.Context, owner, repo, name string) (B
 // any error yields whatever was collected so far (possibly empty). Results
 // are cached per owner/repo and coalesced via singleflight.
 func (c *Client) ListProtectedBranches(ctx context.Context, owner, repo string) []BranchHead {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return nil
+	}
 	key := ForRepo(owner, repo)
 	if cached, ok := c.protectedBranchCache.Get(key); ok {
 		return cached
@@ -284,6 +301,10 @@ func (c *Client) ListProtectedBranches(ctx context.Context, owner, repo string) 
 // MatchingHeadRefs returns branches whose names start with prefix via the
 // git/matching-refs endpoint. Best-effort: any error yields nil.
 func (c *Client) MatchingHeadRefs(ctx context.Context, owner, repo, prefix string) []BranchHead {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return nil
+	}
 	path := fmt.Sprintf("repos/%s/%s/git/matching-refs/heads/%s",
 		url.PathEscape(owner), url.PathEscape(repo), escapeBranchPath(prefix))
 	var resp []struct {
@@ -319,6 +340,15 @@ func escapeBranchPath(name string) string {
 }
 
 // compareResponse is the subset of the GitHub Compare API response we need.
+// comparePath requests the second one-commit page of base...head: only the
+// first page carries the changed files, which can run to megabytes, and
+// every page carries the status and merge base.
+func comparePath(owner, repo, base, head string) string {
+	return fmt.Sprintf("repos/%s/%s/compare/%s...%s?per_page=1&page=2",
+		url.PathEscape(owner), url.PathEscape(repo),
+		url.PathEscape(base), url.PathEscape(head))
+}
+
 type compareResponse struct {
 	Status          string `json:"status"`
 	MergeBaseCommit struct {
@@ -335,6 +365,10 @@ type compareResponse struct {
 // reachability scan cancels siblings on first match) cannot abort the shared
 // comparison the others are waiting on.
 func (c *Client) CompareCommits(ctx context.Context, owner, repo, sha, branchHeadSHA string) (bool, error) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return false, err
+	}
 	if strings.EqualFold(sha, branchHeadSHA) {
 		return true, nil
 	}
@@ -346,9 +380,7 @@ func (c *Client) CompareCommits(ctx context.Context, owner, repo, sha, branchHea
 		if v, ok := c.compareCache.Get(key); ok {
 			return v, nil
 		}
-		path := fmt.Sprintf("repos/%s/%s/compare/%s...%s",
-			url.PathEscape(owner), url.PathEscape(repo),
-			url.PathEscape(sha), url.PathEscape(branchHeadSHA))
+		path := comparePath(owner, repo, sha, branchHeadSHA)
 		var resp compareResponse
 		if err := c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp); err != nil {
 			var httpErr *api.HTTPError
@@ -365,7 +397,7 @@ func (c *Client) CompareCommits(ctx context.Context, owner, repo, sha, branchHea
 				}
 				return false, anonErr
 			}
-			return false, err
+			return false, c.ssoErr(owner, err)
 		}
 		contains := strings.EqualFold(resp.MergeBaseCommit.SHA, sha)
 		c.compareCache.Put(key, contains)
@@ -383,11 +415,24 @@ func (c *Client) CompareCommits(ctx context.Context, owner, repo, sha, branchHea
 // ancestry, forgery, and inconclusive results. Not cached: ancestry checks
 // key on distinct base/head pairs that rarely repeat within a run.
 func (c *Client) CompareRefs(ctx context.Context, owner, repo, base, head string) (status, mergeBaseSHA string, err error) {
-	path := fmt.Sprintf("repos/%s/%s/compare/%s...%s",
-		url.PathEscape(owner), url.PathEscape(repo),
-		url.PathEscape(base), url.PathEscape(head))
+	c, err = c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return "", "", err
+	}
+	path := comparePath(owner, repo, base, head)
 	var resp compareResponse
-	if err := c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp); err != nil {
+	if c.restOnly {
+		err = c.anonGet(ctx, path, &resp)
+	} else {
+		err = c.rest.DoWithContext(ctx, http.MethodGet, path, nil, &resp)
+		// Same fallback as CompareCommits: a public repository behind an
+		// org's SSO is still readable anonymously.
+		if err != nil && IsSAMLEnforcement(err) && c.SSOFallbackEligible(ctx, owner) {
+			resp = compareResponse{}
+			err = c.anonGet(ctx, path, &resp)
+		}
+	}
+	if err != nil {
 		return "", "", err
 	}
 	return resp.Status, resp.MergeBaseCommit.SHA, nil

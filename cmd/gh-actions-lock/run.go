@@ -4,17 +4,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
-	"sync"
+	"strings"
 
 	"github.com/cli/go-gh/v2/pkg/repository"
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/cmd/gh-actions-lock/format"
+	"github.com/github/gh-actions-lock/internal/dep"
+	"github.com/github/gh-actions-lock/internal/ghapi"
+	"github.com/github/gh-actions-lock/internal/lockfile"
 	"github.com/github/gh-actions-lock/internal/pin"
 	"github.com/github/gh-actions-lock/internal/pinpool"
 	"github.com/github/gh-actions-lock/internal/pipeline"
@@ -31,10 +36,6 @@ type checkOptions struct {
 	workflowPaths []string
 	jsonFields    string
 	hostname      string
-	// rescan forces a full reachability re-verification of every recorded
-	// pin, bypassing the fast path that trusts the lockfile. Useful for
-	// audits or when a CI policy requires re-attestation on every run.
-	rescan bool
 	// profileDir, when non-empty, enables profiling: execution trace,
 	// CPU profile, and HTTP request log are written to files in this dir.
 	profileDir string
@@ -61,25 +62,29 @@ type checkOptions struct {
 	// Unlike acceptMoved it does NOT accept unreachable-pin findings
 	// (possible tampering), which stay hard errors.
 	relock bool
-	// verify is a convenience alias for --rescan --no-fix: full
-	// re-verification of every pin with a non-zero exit on any finding.
+	// verify is the frozen mode: the default checks with --no-fix and a
+	// non-zero exit on any blocking finding.
 	verify bool
 	// verifyLocal performs a zero-network static check: every action ref
 	// in scanned workflows must have a corresponding lockfile entry.
 	// No auth, no resolution, no reachability — ideal for pre-commit hooks.
 	verifyLocal bool
-	// noMigrateLocalActions opts out of rewriting same-repo `./…` composite
-	// action refs to the inherently-pinned `$/…` form. Migration runs by
-	// default on fix runs; set this to leave `./…` refs on disk untouched.
-	noMigrateLocalActions bool
+	// ignoreLocalActions keeps a `./…` action that uses remote actions a
+	// warning instead of a blocking error.
+	ignoreLocalActions bool
+	// migrateLocalActions rewrites same-repo `./…` action refs to the
+	// inherently-pinned `$/…` form on fix runs. Opt-in.
+	migrateLocalActions bool
+	// failOnWarning makes a read-only run exit 1 when it reports any
+	// warning. Opt-in; the default exit code ignores warnings.
+	failOnWarning bool
 }
 
 // bindCheckFlags registers the run flags on the root command.
 func bindCheckFlags(cmd *cobra.Command, opts *checkOptions) {
-	cmd.Flags().StringVar(&opts.jsonFields, "json", "", "Output JSON with the specified `fields` (valid,findings,workflows,dependencies)")
+	cmd.Flags().StringVar(&opts.jsonFields, "json", "", "Output JSON with the specified `fields` (valid,findings,workflows,dependencies,pins)")
 	cmd.Flags().Lookup("json").NoOptDefVal = "valid,findings,workflows"
 	cmd.Flags().StringVar(&opts.hostname, "hostname", "", "GitHub hostname to query (defaults to GH_HOST, current repo host, or github.com)")
-	cmd.Flags().BoolVar(&opts.rescan, "rescan", false, "Re-verify reachability for every recorded pin (bypasses the lockfile fast path)")
 	cmd.Flags().BoolVar(&opts.noFix, "no-fix", false, "Read-only: report findings without modifying workflows or the lockfile")
 	cmd.Flags().BoolVar(&opts.noNarrow, "no-narrow", false,
 		"Keep mutable version refs (e.g. v4) instead of narrowing to full semver (e.g. v4.2.1).\n"+
@@ -89,15 +94,22 @@ func bindCheckFlags(cmd *cobra.Command, opts *checkOptions) {
 	cmd.Flags().StringSliceVar(&opts.allowRunners, "allow-runners", nil, "Deprecated no-op: runner restrictions have been removed")
 	cmd.Flags().BoolVarP(&opts.allowAllRunners, "allow-all-runners", "A", false, "Deprecated no-op: runner restrictions have been removed")
 	cmd.Flags().BoolVar(&opts.acceptMoved, "accept-moved", false, "Re-resolve deps flagged as ref-moved or unreachable-pin to their current live SHA")
-	cmd.Flags().BoolVar(&opts.relock, "relock", false, "Bump moved branch/version refs (e.g. main, v4) to their current upstream SHA; leaves unreachable pins as errors")
-	cmd.Flags().BoolVar(&opts.verify, "verify", false, "Full re-verification of every pin (equivalent to --rescan --no-fix)")
+	cmd.Flags().BoolVar(&opts.relock, "relock", false, "Re-resolve every ref and advance moved ones (e.g. main, v4) to their current upstream SHA; leaves unreachable pins as errors")
+	cmd.Flags().BoolVar(&opts.verify, "verify", false, "Frozen check: run the same checks as the default without writing; fails if the lockfile is incomplete or the runner would reject a pin")
 	cmd.Flags().BoolVar(&opts.verifyLocal, "verify-local", false,
 		"Offline lockfile coverage check: verify every action ref has a lockfile entry.\n"+
-			"No network calls, no authentication required — ideal for pre-commit hooks.")
+			"No network calls, no authentication, no file writes — ideal for pre-commit hooks.\n"+
+			"It does not check that the entries are trustworthy; use --verify in CI for that.")
+	cmd.Flags().BoolVar(&opts.failOnWarning, "fail-on-warning", false,
+		"With --verify, --verify-local or --no-fix, exit 1 when any warning is reported")
 	cmd.Flags().StringVar(&opts.profileDir, "profile", "", "Enable profiling: write trace, CPU profile, and HTTP log to `dir`")
-	cmd.Flags().BoolVar(&opts.noMigrateLocalActions, "no-migrate-local-actions", false,
-		"Do not rewrite same-repo `uses: ./…` actions to the inherently-pinned `uses: $/…` form.\n"+
-			"Migration runs by default on fix runs; this leaves `./…` refs on disk untouched.")
+	cmd.Flags().BoolVar(&opts.ignoreLocalActions, "ignore-local-actions", false,
+		"Warn instead of failing when a local `./…` action uses remote actions the lockfile can't cover")
+	cmd.Flags().BoolVar(&opts.migrateLocalActions, "migrate-local-actions", false,
+		"Rewrite same-repo `uses: ./…` actions in workflows to the inherently-pinned `uses: $/…` form")
+	// Older releases spelled the opt-out this way; keep those commands working.
+	cmd.Flags().BoolVar(&opts.ignoreLocalActions, "no-migrate-local-actions", false, "Alias for --ignore-local-actions")
+	_ = cmd.Flags().MarkHidden("no-migrate-local-actions")
 }
 
 // validateOutputFlags rejects incoherent structured-output flag combinations.
@@ -109,13 +121,16 @@ func (opts *checkOptions) validateOutputFlags() error {
 	if opts.verify && opts.verifyLocal {
 		return fmt.Errorf("--verify and --verify-local are mutually exclusive")
 	}
-	if opts.verifyLocal && (opts.rescan || opts.acceptMoved || opts.relock) {
-		return fmt.Errorf("--verify-local cannot be combined with --rescan, --accept-moved, or --relock because it runs offline")
+	if opts.verifyLocal && (opts.acceptMoved || opts.relock) {
+		return fmt.Errorf("--verify-local cannot be combined with --accept-moved or --relock because it runs offline")
+	}
+	if opts.failOnWarning && !opts.verify && !opts.verifyLocal && !opts.noFix {
+		return fmt.Errorf("--fail-on-warning requires --verify, --verify-local or --no-fix")
 	}
 	return nil
 }
 
-func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) error {
+func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) (runErr error) {
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
@@ -124,6 +139,8 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 	errOut := cmd.ErrOrStderr()
 	console := ui.NewWithWriter(errOut)
 	defer console.StopProgress()
+	ghapi.SetRetryNotifier(func(msg string) { console.TermNotice("%s", msg) })
+	defer ghapi.SetRetryNotifier(nil)
 
 	// Expand verify mode flags (see verify.go for both modes).
 	applyVerifyFlags(opts)
@@ -132,6 +149,27 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 	if opts.verifyLocal {
 		return runVerifyLocal(opts, out, console)
 	}
+
+	// Every exit path below writes exactly one run log, judged by runErr, so
+	// the log can never call a failed run valid.
+	rl := &runLog{}
+	defer func() {
+		path := rl.save(runErr)
+		if runErr == nil || opts.jsonFields != "" {
+			return
+		}
+		// A tool failure prints here, before the log path, rather than
+		// after it in execute.
+		if !errors.Is(runErr, errSilent) && !errors.Is(runErr, context.Canceled) {
+			console.StopProgress()
+			console.TermError("%s", runErr)
+			runErr = printedError{runErr}
+		}
+		if path != "" {
+			console.TermBlank()
+			console.TermDetail("Run log: %s", path)
+		}
+	}()
 
 	// Profiling: when --profile is set, start trace + CPU profile + HTTP log.
 	var prof *profile.Session
@@ -168,52 +206,15 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 	// this before newRun overwrites opts.workflowPaths with the discovered
 	// set.
 	fullScan := len(opts.workflowPaths) == 0
-	// check fix mode can rebuild a deleted lockfile, so interactive sessions
-	// may delete-and-recreate an unreadable one. --no-fix is read-only and
-	// must not delete; it fails instead.
-	recoverLock := newLockRecovery(noInteractiveFlag(cmd), console, confirmFactoryHook, !opts.noFix)
+	recoverLock := newLockRecovery()
 	paths, r, store, err := newRun(opts.workflowPaths, opts.hostname, pool, newResolver, recoverLock)
 	if err != nil {
 		return err
 	}
-	// Pre-warm resolver caches from the lockfile so repeat runs skip
-	// redundant GraphQL and REST calls. Skipped when --rescan is set:
-	// a full re-verification must hit the network to detect ref movement.
-	// --accept-moved and --relock both imply --rescan (must detect what
-	// moved before re-pinning).
-	if opts.acceptMoved || opts.relock {
-		opts.rescan = true
-	}
-	trustLockfileCaches := !opts.rescan
-	if trustLockfileCaches {
-		r.SeedFromLockfile(store.AllDeps())
-	}
-	endSetup()
-
-	opts.workflowPaths = paths
-
-	// Rewrite same-repo `./…` action refs to the inherently-pinned `$/…` form
-	// before scanning, so the diagnosis sees compliant refs. Runs by default on
-	// fix runs; opt out with --no-migrate-local-actions. Read-only runs
-	// (--no-fix) never touch disk.
-	if !opts.noMigrateLocalActions && !opts.noFix {
-		migrated, err := migrateLocalActions(opts.workflowPaths)
-		if err != nil {
-			return err
-		}
-		if migrated > 0 && opts.jsonFields == "" {
-			console.TermSuccess("Migrated %d local %s to `$/…`", migrated, ui.Pluralize(migrated, "action", "actions"))
-		}
-	}
-
-	// Reconcile the lockfile's recorded workflow set against what's on disk.
-	// Only a full-directory scan can prove a workflow was deleted; a partial
-	// invocation (explicit paths) has no authority to prune out-of-scope
-	// entries. keep is authoritative only when fullScan is true.
-	var keepWorkflows map[string]bool
+	rl.resolver, rl.store = r, store
 	var staleWorkflows []string
 	if fullScan {
-		keepWorkflows = make(map[string]bool, len(paths))
+		keepWorkflows := make(map[string]bool, len(paths))
 		for _, p := range paths {
 			keepWorkflows[workflowfile.KeyFromPath(p)] = true
 		}
@@ -223,6 +224,69 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 			}
 		}
 		sort.Strings(staleWorkflows)
+		if !opts.noFix && len(staleWorkflows) > 0 {
+			var refs []parserlock.ActionRef
+			for _, pw := range pipeline.ParseAll(paths, nil) {
+				if pw.LoadErr != nil {
+					return fmt.Errorf("scanning %s: %w", pw.Path, pw.LoadErr)
+				}
+				scanErrors := append(pw.SelfRepositoryRefErrs, pw.SelfRepositoryResolutionErrs...)
+				if len(scanErrors) > 0 {
+					return fmt.Errorf("scanning %s: %s", pw.Path, strings.Join(scanErrors, "; "))
+				}
+				refs = append(refs, pw.Refs...)
+			}
+			// Drop obsolete pins before binding hosts or verifying identities.
+			// This is in-memory only; a failed run leaves the file untouched.
+			store.PruneWorkflows(keepWorkflows, refs...)
+		}
+	}
+	if err := store.SetHostname(r.Hostname()); err != nil {
+		return err
+	}
+	recorded := store.AllDeps()
+	if err := r.SeedHosts(recorded); err != nil {
+		return err
+	}
+	scope := make([]string, len(paths))
+	for i, p := range paths {
+		scope[i] = workflowfile.KeyFromPath(p)
+	}
+	if err := store.VerifyHosts(ctx, scope); err != nil {
+		return err
+	}
+	seedable := slices.DeleteFunc(recorded, func(d dep.Dependency) bool { return !lockfile.Seedable(d) })
+	r.SeedBranchHints(seedable)
+	// Locked refs are sticky: resolve them from the lockfile. --accept-moved
+	// and --relock must see what moved, so they resolve everything live.
+	relock := opts.acceptMoved || opts.relock
+	if !relock {
+		r.SeedFromLockfile(seedable)
+	}
+	endSetup()
+
+	opts.workflowPaths = paths
+
+	// committed guards the all-or-nothing rule: until pin.Commit succeeds,
+	// every disk write this run made is rolled back.
+	committed := false
+
+	// Rewrite same-repo `./…` action refs to the inherently-pinned `$/…` form
+	// before scanning, so the diagnosis sees compliant refs. Opt in with
+	// --migrate-local-actions; read-only runs (--no-fix) never touch disk.
+	migrated := 0
+	if opts.migrateLocalActions && !opts.noFix {
+		var undo func()
+		var err error
+		migrated, undo, err = migrateLocalActions(opts.workflowPaths)
+		defer func() {
+			if !committed {
+				undo()
+			}
+		}()
+		if err != nil {
+			return err
+		}
 	}
 
 	// Detailed narration is suppressed from the terminal during the run so the
@@ -243,13 +307,15 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 		console.StartProgress(fmt.Sprintf("Scanning %d %s", total, ui.Pluralize(total, "workflow", "workflows")))
 	}
 
-	// Build a Lister for pin narrowing, reusing the resolver's API client; cooldown is resolved dependabot > config file > none.
+	// Cooldown sets the fresh-tag warning window for pins this run makes; it
+	// doesn't filter pin selection. Only fix runs need its policy,
+	// diagnostics, and the tag lister.
 	var tagger *tag.Lister
 	var cooldownCfg tag.CooldownConfig
 	var cooldownWarnings []string
-	if gc := r.GHClient(); gc != nil {
+	if gc := r.GHClient(); gc != nil && !opts.noFix {
 		cooldownCfg, _, cooldownWarnings = ResolveCooldown(".")
-		tagger = tag.NewLister(gc, cooldownCfg)
+		tagger = tag.NewLister(gc)
 	}
 
 	runOpts := pipeline.RunOptions{
@@ -257,19 +323,19 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 		Resolver:      r,
 		Store:         store,
 		Pool:          pool,
-		Rescan:        opts.rescan,
-		Profile:       prof,
+		Relock:        relock,
+		// Accepting a moved pin relies on planning to re-record it, which a
+		// read-only run never does.
+		AcceptMoved: opts.acceptMoved && !opts.noFix,
+		Verify:      opts.verify,
+		ReadOnly:    opts.noFix,
+		Profile:     prof,
 	}
-	// Defer spinner start until actual network work begins. The fast path
-	// (everything trusted from the lockfile) returns before resolve fires,
-	// so the spinner never appears and there's no flicker.
+	// Recorded pins are still checked online (parity, ancestry, locked
+	// manifests), so start the spinner before the pipeline. Its grace period
+	// keeps runs that finish quickly from flickering one.
 	if showSpinner {
-		var once sync.Once
-		runOpts.OnResolveProgress = func(done, total int) {
-			once.Do(func() {
-				console.StartProgress("Resolving actions")
-			})
-		}
+		console.StartProgress(fmt.Sprintf("Checking %d %s", total, ui.Pluralize(total, "workflow", "workflows")))
 	}
 
 	endRun := prof.Phase("pipeline.Run (scan+resolve+reachability+diagnose)")
@@ -286,13 +352,24 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 
 	report := result.Report
 	valid := result.Valid
-	skippedRescan := result.SkippedRescan
+	if blockLocalActions(report, opts.ignoreLocalActions) {
+		valid = false
+	}
+	// A read-only run writes nothing, so a finding deferred on a write stands.
+	if opts.noFix {
+		report.RestoreDeferred()
+		valid = report.IsValid()
+	}
 
 	// Read-only modes never touch the lockfile, so surface stale entries as
-	// non-blocking info findings instead of pruning them. Fix mode prunes
-	// them below (before the lockfile is saved) and reports that instead.
+	// non-blocking info findings instead of pruning them. Fix mode reports
+	// the prune only after the updated lockfile is saved.
 	if opts.noFix && len(staleWorkflows) > 0 {
 		appendStaleWorkflowFindings(report, staleWorkflows, false)
+	}
+	if opts.noFix {
+		appendOwnSHAEntryFindings(report, store)
+		valid = report.IsValid()
 	}
 
 	// --no-onboard: refuse to onboard new workflows or actions. Rewrite the
@@ -309,9 +386,10 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 		}
 	}
 
-	// Surface Dependabot cooldown keys we don't honor before the diagnosis so
-	// they reach both read-only (--no-fix/--verify) and fix runs. Non-blocking.
+	// Surface ignored cooldown keys only when the policy applies to this run.
 	appendCooldownConfigFindings(report, cooldownWarnings)
+
+	rl.report, rl.valid = report, valid
 
 	// Render the read-only diagnosis. --json selects the renderer; it does
 	// not decide whether fixes are applied. Terminal output is shown up front
@@ -322,7 +400,7 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 		if showSpinner {
 			console.PauseProgress()
 		}
-		format.PresentResults(console, report, valid, true)
+		format.PresentResults(console, report, valid, !opts.noFix)
 		if showSpinner {
 			console.ResumeProgress()
 		}
@@ -333,7 +411,7 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 	if opts.noFix {
 		console.StopProgress()
 		if opts.jsonFields != "" {
-			if err := format.WriteJSON(out, report, valid, opts.jsonFields, cliVersion(), store.File().Version); err != nil {
+			if err := format.WriteJSON(out, report, nil, valid, opts.jsonFields, cliVersion(), store.File().Version, r.Hostname()); err != nil {
 				return err
 			}
 		}
@@ -349,10 +427,21 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 			if opts.jsonFields == "" {
 				hasFixable := format.PresentReadOnlyFailures(console, report)
 				if hasFixable {
-					console.TermDetail("Re-run without --no-fix to apply fixes.")
+					flag := "--no-fix"
+					if opts.verify {
+						flag = "--verify"
+					}
+					console.TermDetail("Re-run without %s to apply fixes.", flag)
 				}
 			}
 			return errSilent
+		}
+		if err := failOnWarnings(opts, report, console); err != nil {
+			return err
+		}
+		if opts.jsonFields == "" {
+			n := len(report.Workflows)
+			console.TermSuccess("All %d %s valid", n, ui.Pluralize(n, "workflow", "workflows"))
 		}
 		return nil
 	}
@@ -376,36 +465,91 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 		Pool:        pool,
 		RepoOwner:   repoOwner,
 		RepoName:    repoName,
-		Version:     cliVersion(),
 		NoNarrow:    opts.noNarrow,
 		AcceptMoved: opts.acceptMoved,
 		Relock:      opts.relock,
 		PartialScan: !fullScan,
 	})
 	endPlan()
+	rl.record = record
+	copts := &pin.CommitOptions{SkipNewWorkflowEntries: noOnboardFlag(cmd)}
+	if planErr == nil {
+		planErr = pin.PlanEntryRepairs(ctx, record, store, r, report, copts)
+	}
+	if planErr == nil && len(record.Unresolved()) > 0 {
+		planErr = fmt.Errorf("cannot write an incomplete lockfile: %d unresolved dependencies", len(record.Unresolved()))
+	}
 	if planErr != nil {
 		console.StopProgress()
+		// Nothing is written, so every deferred entry stays as recorded.
+		report.RestoreDeferred()
+		unresolved := replaceOffHistoryFindings(report, record.Unresolved())
+		if opts.jsonFields != "" {
+			if err := format.WriteJSON(out, report, record, false, opts.jsonFields, cliVersion(), store.File().Version, r.Hostname()); err != nil {
+				return err
+			}
+		}
+		if len(record.Unresolved()) > 0 {
+			if opts.jsonFields == "" {
+				if len(unresolved) < len(record.Unresolved()) {
+					format.PresentReadOnlyFailures(console, report)
+				}
+				if len(unresolved) > 0 {
+					renderUnresolvedWarnings(console, unresolved)
+				}
+				console.TermBlank()
+				console.TermError("Nothing was written: fix the errors above and re-run")
+				if fullScan {
+					console.TermDetail("To lock only some workflows, pass their paths: gh actions-lock <workflow>...")
+				}
+			}
+			return errSilent
+		}
 		return fmt.Errorf("planning pins: %w", planErr)
 	}
 
-	// Prune stale workflow entries before the commit persists the lockfile.
-	// Removing the keys orphans their pins, which Save's existing GC then
-	// drops. Only reached in fix mode (--no-fix returns earlier) and only on
-	// a full scan (staleWorkflows is empty otherwise).
-	if len(staleWorkflows) > 0 {
-		store.PruneWorkflows(keepWorkflows)
+	// Parity excused or accepted some findings on the strength of this
+	// write; any it doesn't bear out block it.
+	if err := pin.Audit(ctx, record, store, report, copts); err != nil {
+		console.StopProgress()
+		return fmt.Errorf("checking the planned write: %w", err)
+	}
+
+	// All or nothing: a run with errors it cannot fix writes nothing.
+	if runHasBlockingErrors(report, record, opts.acceptMoved) {
+		console.StopProgress()
+		report.RestoreDeferred()
+		if opts.jsonFields != "" {
+			if err := format.WriteJSON(out, report, record, false, opts.jsonFields, cliVersion(), store.File().Version, r.Hostname()); err != nil {
+				return err
+			}
+			return errSilent
+		}
+		if investigated := record.Investigated(); len(investigated) > 0 {
+			renderInvestigationAlerts(console, investigated, r)
+		}
+		format.PresentReadOnlyFailures(console, withoutPendingPins(report))
+		console.TermBlank()
+		console.TermError("Nothing was written: fix the errors above and re-run")
+		return errSilent
 	}
 
 	// Commit: write all changes to disk atomically (fast local I/O, no
 	// spinner label — it finishes before the user could read one).
 	endCommit := prof.Phase("pin.Commit (disk writes)")
-	if err := pin.Commit(ctx, record, store, nil); err != nil {
+	if err := pin.Commit(ctx, record, store, copts); err != nil {
 		console.StopProgress()
 		return fmt.Errorf("committing pins: %w", err)
 	}
+	committed = true
 	endCommit()
 
 	console.StopProgress()
+	if migrated > 0 && opts.jsonFields == "" {
+		console.TermSuccess("Migrated %d local %s to `$/…`", migrated, ui.Pluralize(migrated, "action", "actions"))
+	}
+
+	appendUnselectedOwnSHAWarnings(report, store)
 
 	// Record the prune in the report so --json consumers see what was
 	// dropped. The terminal surface reports it via the pin summary instead.
@@ -417,69 +561,115 @@ func runCheck(cmd *cobra.Command, opts *checkOptions, newResolver resolverFunc) 
 	// in --json output. Suppressed when --no-narrow is set (user chose
 	// this deliberately).
 	if !opts.noNarrow {
-		injectVersionRefFindings(report, record)
+		injectVersionRefFindings(ctx, report, record, r)
 	}
 
-	// Nudge on freshly pinned tags for actions with no effective cooldown.
-	// Non-blocking; per-entry so a global "configured" flag can't mask an
-	// action whose effective cooldown is 0.
+	// Nudge on freshly pinned tags, using each action's effective cooldown
+	// as its freshness window (freshTagWindow when none). Non-blocking.
 	if tagger != nil {
 		injectFreshTagFindings(ctx, report, record, tagger, cooldownCfg)
 	}
 
-	// Write the run log.
-	record.Repo = &pin.RepoInfo{Owner: repoOwner, Name: repoName, Host: resolveHostname(opts.hostname)}
-	if path, werr := record.WriteJSON(); werr == nil && opts.jsonFields == "" {
-		defer func() {
-			console.TermBlank()
-			console.TermDetail("Resolution record: %s", path)
-		}()
-	}
-
-	// JSON mode emits the (pre-fix) diagnosis now — after the commit
-	// succeeded — so machine consumers never see findings for a run that
-	// then failed to write. Exit code mirrors the terminal autofix path: a
-	// non-zero exit only when findings remain that can't be auto-fixed
-	// (lockfile forgery).
+	// JSON mode reports the state the commit left, and only after it
+	// succeeded, so machine consumers never see findings for a run that
+	// then failed to write. The run log keeps the pre-fix diagnosis.
 	if opts.jsonFields != "" {
-		if err := format.WriteJSON(out, report, valid, opts.jsonFields, cliVersion(), store.File().Version); err != nil {
-			return err
-		}
-		if reportHasUnfixableErrors(report, opts.acceptMoved) || len(record.Investigated()) > 0 {
-			return errSilent
-		}
-		return nil
+		fixed := postFixReport(report, record)
+		return format.WriteJSON(out, fixed, record, fixed.IsValid(), opts.jsonFields, cliVersion(), store.File().Version, r.Hostname())
 	}
 
 	// Terminal summary.
-	hasInconclusive := opts.rescan && report.HasInconclusive()
-	summaryErr := renderPinSummary(ctx, console, record, report, r, skippedRescan, hasInconclusive, refusedLabels, opts.noNarrow, opts.acceptMoved, store.OriginalVersion(), staleWorkflows)
+	return renderPinSummary(ctx, console, record, report, r, refusedLabels, opts.noNarrow, opts.acceptMoved, store.OriginalVersion(), staleWorkflows)
+}
 
-	if summaryErr != nil {
-		return summaryErr
+// failOnWarnings returns errSilent when --fail-on-warning is set and the
+// run reported a warning. It counts what --json reports, which includes
+// warnings the terminal summary leaves out (such as a moved branch ref).
+func failOnWarnings(opts *checkOptions, report *checks.Report, console *ui.UI) error {
+	if !opts.failOnWarning {
+		return nil
 	}
+	n := format.CountWarnings(report)
+	if n == 0 {
+		return nil
+	}
+	if opts.jsonFields == "" {
+		console.TermError("%d %s reported and --fail-on-warning is set", n, ui.Pluralize(n, "warning", "warnings"))
+		console.TermDetail("Run with --json=findings to list every warning.")
+	}
+	return errSilent
+}
 
-	// --rescan strict gate: inconclusive reachability is a hard failure when
-	// the user explicitly requested a full re-verification. Without this,
-	// inconclusive findings (e.g. SAML-blocked branch listing) silently pass
-	// and the "✓ All N workflows valid" message is misleading.
-	if hasInconclusive {
-		return errSilent
+// postFixReport is report as a committed write left it. A run commits only
+// when it can fix every error it found (see runHasBlockingErrors), so no error
+// stands afterwards; warnings and info findings remain, except a sha-as-ref
+// for a bare-SHA `uses:` the commit replaced with a symbolic ref: that line
+// no longer exists.
+func postFixReport(report *checks.Report, record *pin.Record) *checks.Report {
+	rewrites := map[string]map[string]string{}
+	if record != nil {
+		for _, wp := range record.Workflows {
+			rewrites[wp.Path] = wp.Rewrites
+		}
 	}
-	return nil
+	committed := map[string]map[string]bool{}
+	unfixed := func(path string, ff []checks.Finding) []checks.Finding {
+		return slices.DeleteFunc(slices.Clone(ff), func(f checks.Finding) bool {
+			if f.Severity == checks.SeverityError {
+				return true
+			}
+			if f.Category != checks.ShaAsRef || f.ActionRef == nil {
+				return false
+			}
+			use := f.ActionRef.FullName() + "@" + f.ActionRef.Ref
+			target, ok := workflowfile.LookupRewrite(use, rewrites[path])
+			if !ok || parserlock.IsFullSha(target[strings.LastIndex(target, "@")+1:]) {
+				return false
+			}
+			if _, scanned := committed[path]; !scanned {
+				committed[path] = committedUses(path)
+			}
+			return committed[path] != nil && !committed[path][use]
+		})
+	}
+	out := *report
+	out.RepoFindings = unfixed("", report.RepoFindings)
+	out.Workflows = make([]checks.WorkflowReport, len(report.Workflows))
+	for i, wr := range report.Workflows {
+		wr.Findings = unfixed(wr.Path, wr.Findings)
+		out.Workflows[i] = wr
+	}
+	return &out
+}
+
+// committedUses reads the `uses:` values the workflow has after Commit. A
+// planned rewrite alone doesn't prove the old value is gone: RewriteActionRefs
+// skips anchored and aliased scalars. nil means the file couldn't be read, and
+// the caller keeps every warning.
+func committedUses(path string) map[string]bool {
+	wf, err := workflowfile.Load(path)
+	if err != nil {
+		return nil
+	}
+	uses := map[string]bool{}
+	for _, ref := range wf.ExtractActionRefs().Refs {
+		uses[ref.FullName()+"@"+ref.Ref] = true
+	}
+	return uses
 }
 
 // injectVersionRefFindings appends info-severity findings for entries pinned
 // with a non-full-semver ref (v4, v3.1, main, etc.). These surface in --json
 // output so machine consumers can detect imprecise refs.
-func injectVersionRefFindings(report *checks.Report, record *pin.Record) {
+func injectVersionRefFindings(ctx context.Context, report *checks.Report, record *pin.Record, r *resolve.Resolver) {
 	// Index which workflows each non-semver dep appears in.
 	type depInfo struct {
 		nwo string
 		ref string
 		wfs map[string]bool
 	}
-	seen := map[string]*depInfo{} // NWO@Ref → info
+	seen := map[string]*depInfo{}      // NWO@Ref → info
+	familyHasFull := map[string]bool{} // NWO@family → has a full semver tag
 	for _, e := range record.Entries {
 		if e.Resolution != pin.Pinned && e.Resolution != pin.Verified {
 			continue
@@ -489,7 +679,7 @@ func injectVersionRefFindings(report *checks.Report, record *pin.Record) {
 		if !e.Direct {
 			continue
 		}
-		sv, ok := parserlock.ParseSemVer(e.Ref)
+		sv, ok := tag.ParseVersion(e.Ref)
 		if ok && sv.IsFull() {
 			continue
 		}
@@ -497,6 +687,19 @@ func injectVersionRefFindings(report *checks.Report, record *pin.Record) {
 		// like canary, main, nightly which are intentional.
 		if !ok {
 			continue
+		}
+		// A prefixed ref such as releases/v4 is often a branch with no
+		// tags in its family; there is no full tag to suggest.
+		if family := tag.Family(sv); family != "" {
+			fk := e.NWO + "@" + family
+			has, cached := familyHasFull[fk]
+			if !cached {
+				has = latestFullSemverTag(ctx, r, e.NWO, family) != ""
+				familyHasFull[fk] = has
+			}
+			if !has {
+				continue
+			}
 		}
 		key := e.NWO + "@" + e.Ref
 		di, exists := seen[key]
@@ -563,72 +766,116 @@ func cliVersion() string {
 	return "unknown"
 }
 
-// migrateLocalActions rewrites same-repo `./…` action refs to `$/…` and writes
-// changes to disk. It covers two kinds of files: the discovered workflow files,
-// and every in-repo composite action definition file (action.yml/action.yaml)
-// found under the repository root. The latter is why a composite action that
-// internally uses `uses: ./helper` gets fixed too, not just the workflow that
-// calls it. Returns the total number of `uses:` lines rewritten.
-func migrateLocalActions(paths []string) (int, error) {
-	files := append([]string(nil), paths...)
-
-	// Also sweep in-repo composite action files. The repo root is derived from
-	// a workflow path (they live under .github/workflows/); onboarding only
-	// runs when workflows exist, so an empty paths list means nothing to do.
-	if len(paths) > 0 {
-		if root := workflowfile.FindRepoRoot(paths[0]); root != "" {
-			actionFiles, err := workflowfile.DiscoverCompositeActionFiles(root)
-			if err != nil {
-				return 0, err
-			}
-			files = append(files, actionFiles...)
+// migrateLocalActions rewrites same-repo `./…` action refs in the workflow
+// files to `$/…` and writes changes to disk. Action files are never written.
+// Returns the total number of `uses:` lines rewritten and an undo func that
+// restores the original contents; undo is never nil.
+func migrateLocalActions(paths []string) (int, func(), error) {
+	var written []plannedMigration
+	undo := func() {
+		for _, m := range written {
+			_ = os.WriteFile(m.path, m.original, 0o644)
 		}
 	}
 
-	type plannedMigration struct {
-		path    string
-		content []byte
-		changed int
-	}
 	var migrations []plannedMigration
 	seen := make(map[string]bool)
-	for _, path := range files {
+	for _, path := range paths {
 		absPath, err := filepath.Abs(path)
 		if err != nil {
-			return 0, fmt.Errorf("resolving migration path %s: %w", path, err)
+			return 0, undo, fmt.Errorf("resolving migration path %s: %w", path, err)
 		}
 		if seen[absPath] {
 			continue
 		}
 		seen[absPath] = true
 
-		if root := workflowfile.FindRepoRoot(path); root != "" {
+		root, err := workflowfile.FindRepoRoot(path)
+		if err != nil {
+			return 0, undo, fmt.Errorf("refusing to migrate %s: %w", path, err)
+		}
+		if root != "" {
 			if err := workflowfile.ValidatePathWithinRoot(root, path); err != nil {
-				return 0, fmt.Errorf("refusing to migrate %s: %w", path, err)
+				return 0, undo, fmt.Errorf("refusing to migrate %s: %w", path, err)
 			}
 		}
-		wf, err := workflowfile.Load(path)
+		original, err := os.ReadFile(path)
 		if err != nil {
-			return 0, fmt.Errorf("loading %s: %w", path, err)
+			return 0, undo, fmt.Errorf("loading %s: %w", path, err)
+		}
+		// Invalid YAML can't be migrated; the scan reports it as a load
+		// finding like any other run, so skip it. Anything else aborts.
+		wf, err := workflowfile.Parse(path, original)
+		if err != nil {
+			var syntaxErr *workflowfile.SyntaxError
+			if errors.As(err, &syntaxErr) {
+				continue
+			}
+			return 0, undo, fmt.Errorf("loading %s: %w", path, err)
 		}
 		content, changed, err := wf.MigrateLocalActionsToSelfRepository()
 		if err != nil {
-			return 0, fmt.Errorf("refusing to migrate %s: %w", path, err)
+			return 0, undo, fmt.Errorf("refusing to migrate %s: %w", path, err)
 		}
 		if changed == 0 {
 			continue
 		}
-		migrations = append(migrations, plannedMigration{path: path, content: content, changed: changed})
+		migrations = append(migrations, plannedMigration{path: path, original: original, content: content, changed: changed})
 	}
 
 	// Do not write anything until every candidate has passed structural and
 	// repository-boundary validation.
-	written := 0
+	total := 0
 	for _, plan := range migrations {
+		written = append(written, plan)
 		if err := os.WriteFile(plan.path, plan.content, 0o644); err != nil {
-			return written, fmt.Errorf("writing %s: %w", plan.path, err)
+			return total, undo, fmt.Errorf("writing %s: %w", plan.path, err)
 		}
-		written += plan.changed
+		total += plan.changed
 	}
-	return written, nil
+	return total, undo, nil
+}
+
+type plannedMigration struct {
+	path     string
+	original []byte
+	content  []byte
+	changed  int
+}
+
+// blockLocalActions turns each local-action warning whose checked-in
+// composite uses remote actions into a blocking error: the runner needs a pin
+// for each, and the lockfile can't record one for a `./…` action, so the job
+// would fail once the lockfile is enforced. The message doesn't name those
+// actions, since the workspace may hold something else at run time. It
+// reports whether any finding was blocked.
+func blockLocalActions(report *checks.Report, ignore bool) bool {
+	if ignore {
+		return false
+	}
+	blocked := false
+	for i := range report.Workflows {
+		for j := range report.Workflows[i].Findings {
+			f := &report.Workflows[i].Findings[j]
+			if f.Category != checks.LocalAction || len(f.LocalRemoteUses) == 0 {
+				continue
+			}
+			subject := f.LocalPath
+			fix := "Pass --migrate-local-actions to lock this repo's copy as $/, or --ignore-local-actions to keep ./."
+			switch {
+			case f.ParentFile != "":
+				subject += " (in " + f.ParentFile + ")"
+				fix = "Change it to $/" + strings.TrimPrefix(f.LocalPath, "./") + " in " + f.ParentFile + ", or pass --ignore-local-actions to keep ./."
+			case f.ParentNWO != "":
+				subject += " (in " + f.ParentNWO + ")"
+				fix = "Pass --ignore-local-actions to keep ./."
+			}
+			cause := subject + " runs whatever is in the workspace, so the lockfile can't cover it or the actions it uses; they'll fail when the lockfile is enforced."
+			f.Severity = checks.SeverityError
+			f.Detail = cause + " " + fix
+			f.TermDetail = cause + "\n    " + fix
+			blocked = true
+		}
+	}
+	return blocked
 }

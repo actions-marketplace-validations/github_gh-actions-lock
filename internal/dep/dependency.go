@@ -4,6 +4,7 @@ package dep
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
@@ -15,7 +16,11 @@ import (
 // resolver traversal, and lockfile serialization — never persisted on disk
 // and not part of any public API.
 type Dependency struct {
-	NWO string // owner/repo (no path)
+	Hostname string // owning GitHub instance; empty means the invocation's home host
+	NWO      string // canonical owner/repo (no path)
+	// OriginalRefs are the refs as written when they followed a rename or
+	// transfer redirect to NWO.
+	OriginalRefs []parserlock.ActionRef
 	// Path is the optional sub-action subpath as written in `uses:`
 	// (e.g. "save" for actions/cache/save). It is preserved on the
 	// in-memory dep so resolver-time graph traversal can fetch the
@@ -29,6 +34,11 @@ type Dependency struct {
 	HashAlgo string // "sha1" or "sha256"
 	// OriginalRef is the lockfile key ref before an in-memory rewrite.
 	OriginalRef string
+	// RenamedFrom lists the lockfile keys before a same-repository rename.
+	RenamedFrom []string
+	// FromLock marks a dependency taken from the lockfile without reading
+	// its manifest, so the lockfile keeps its recorded `uses:`.
+	FromLock bool
 	// Tag is the discovered release/tag pointing at SHA, if any. Optional.
 	// Populated by the pin-time discovery pass; not read from `uses:`.
 	Tag string
@@ -78,14 +88,23 @@ func detectHashAlgo(hash string) string {
 }
 
 // Dedup returns a copy of deps with duplicates (by Key) removed,
-// preserving first-seen order.
+// preserving first-seen order and merging OriginalRefs.
 func Dedup(deps []Dependency) []Dependency {
-	seen := make(map[string]bool, len(deps))
+	seen := make(map[string]int, len(deps))
 	out := make([]Dependency, 0, len(deps))
 	for _, d := range deps {
-		if k := d.Key(); !seen[k] {
-			seen[k] = true
+		i, ok := seen[d.Key()]
+		if !ok {
+			seen[d.Key()] = len(out)
 			out = append(out, d)
+			continue
+		}
+		// Another sub-action of the same entry may come from the lockfile.
+		out[i].FromLock = out[i].FromLock || d.FromLock
+		for _, ref := range d.OriginalRefs {
+			if !slices.Contains(out[i].OriginalRefs, ref) {
+				out[i].OriginalRefs = append(out[i].OriginalRefs, ref)
+			}
 		}
 	}
 	return out
@@ -100,7 +119,9 @@ type ParentMap map[string][]string
 // RekeyParentMap returns a new ParentMap with both child keys and parent
 // values rewritten according to rewrites (e.g. tag narrowing v4 → v4.3.1,
 // or ReverseLookup replacing a SHA with a discovered tag). The input
-// is not mutated.
+// is not mutated. Children that a rewrite merges share their parents, and
+// an edge a rewrite turns into a self-edge is dropped: parent and child are
+// then one lockfile entry at one commit, so the child is already locked.
 func RekeyParentMap(pm ParentMap, rewrites map[string]string) ParentMap {
 	if len(pm) == 0 {
 		return ParentMap{}
@@ -118,15 +139,18 @@ func RekeyParentMap(pm ParentMap, rewrites map[string]string) ParentMap {
 		if rk, ok := rewrites[childKey]; ok {
 			newChild = rk
 		}
-		newParents := make([]string, len(parents))
-		for i, p := range parents {
+		newParents := updated[newChild]
+		for _, p := range parents {
 			if rk, ok := rewrites[p]; ok {
-				newParents[i] = rk
-			} else {
-				newParents[i] = p
+				p = rk
+			}
+			if p != newChild && !slices.Contains(newParents, p) {
+				newParents = append(newParents, p)
 			}
 		}
-		updated[newChild] = newParents
+		if len(newParents) > 0 {
+			updated[newChild] = newParents
+		}
 	}
 	return updated
 }

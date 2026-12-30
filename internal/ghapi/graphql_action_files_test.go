@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/cli/go-gh/v2/pkg/api"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildActionFileQuery(t *testing.T) {
@@ -48,6 +50,28 @@ func TestBuildActionFileQuery(t *testing.T) {
 	}
 }
 
+func TestActionFileDockerfile(t *testing.T) {
+	refs := []ActionFileRequest{
+		{Owner: "acme", Repo: "plain", Ref: "v1"},
+		{Owner: "acme", Repo: "tools", Path: "build", Ref: "v1", Dockerfile: true},
+	}
+	query, vars, aliases := buildActionFileQuery(refs)
+	assert.NotContains(t, query, "$docker0")
+	assert.Contains(t, query, "dockerfile: file(path: $docker1) { oid } dockerfileLower: file(path: $dockerLower1) { oid }")
+	assert.Equal(t, "build/Dockerfile", vars["docker1"])
+	assert.Equal(t, "build/dockerfile", vars["dockerLower1"])
+
+	data := map[string]json.RawMessage{
+		"a0": json.RawMessage(`{"nameWithOwner":"acme/plain","object":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`),
+		"a1": json.RawMessage(`{"nameWithOwner":"acme/tools","object":{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","dockerfile":null,"dockerfileLower":{"oid":"cccccccccccccccccccccccccccccccccccccccc"}}}`),
+	}
+	gqlErr := &api.GraphQLError{Errors: []api.GraphQLErrorItem{{Type: "NOT_FOUND", Path: []any{"a1", "object", "dockerfile"}, Message: "not found"}}}
+	results := parseActionFileResponse(data, refs, aliases, gqlErr, "")
+	require.NoError(t, results[1].Err)
+	assert.False(t, results[0].Dockerfile)
+	assert.True(t, results[1].Dockerfile)
+}
+
 func TestParseActionFileResponse(t *testing.T) {
 	refs := []ActionFileRequest{
 		{Owner: "actions", Repo: "checkout", Ref: "v6"},
@@ -77,6 +101,85 @@ func TestParseActionFileResponse(t *testing.T) {
 	}
 }
 
+func TestParseActionFileResponse_FileErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string
+		errors  []api.GraphQLErrorItem
+		wantErr bool
+	}{
+		{
+			name: "yml exists and yaml is absent", file: "file",
+			errors: []api.GraphQLErrorItem{{Type: "NOT_FOUND", Path: []any{"a0", "object", "fileYaml"}}},
+		},
+		{
+			name: "yaml exists and yml is absent", file: "fileYaml",
+			errors: []api.GraphQLErrorItem{{Type: "NOT_FOUND", Path: []any{"a0", "object", "file"}}},
+		},
+		{
+			name: "reusable workflow has neither metadata file",
+			errors: []api.GraphQLErrorItem{
+				{Type: "NOT_FOUND", Path: []any{"a0", "object", "file"}},
+				{Type: "NOT_FOUND", Path: []any{"a0", "object", "fileYaml"}},
+			},
+		},
+		{
+			name: "forbidden alternate remains fatal", file: "file", wantErr: true,
+			errors: []api.GraphQLErrorItem{{Type: "FORBIDDEN", Path: []any{"a0", "object", "fileYaml"}}},
+		},
+		{
+			name: "unknown metadata failure remains fatal", wantErr: true,
+			errors: []api.GraphQLErrorItem{{Path: []any{"a0", "object", "file"}}},
+		},
+		{
+			name: "missing commit remains fatal", wantErr: true,
+			errors: []api.GraphQLErrorItem{{Type: "NOT_FOUND", Path: []any{"a0", "object"}}},
+		},
+		{
+			name: "nested object failure remains fatal", wantErr: true,
+			errors: []api.GraphQLErrorItem{{Type: "NOT_FOUND", Path: []any{"a0", "object", "file", "object"}}},
+		},
+		{
+			name: "missing file does not hide later denial", wantErr: true,
+			errors: []api.GraphQLErrorItem{
+				{Type: "NOT_FOUND", Path: []any{"a0", "object", "file"}},
+				{Type: "FORBIDDEN", Path: []any{"a0", "object", "fileYaml"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			object := map[string]any{"oid": sha}
+			if tt.file != "" {
+				object[tt.file] = map[string]any{"object": map[string]any{"text": "runs:\n  using: node20\n"}}
+			}
+			raw, err := json.Marshal(map[string]any{"object": object})
+			require.NoError(t, err)
+			for i := range tt.errors {
+				tt.errors[i].Message = "file lookup failed"
+			}
+			results := parseActionFileResponse(
+				map[string]json.RawMessage{"a0": raw},
+				[]ActionFileRequest{{Owner: "o", Repo: "r", Ref: "v1"}},
+				map[string]int{"a0": 0},
+				&api.GraphQLError{Errors: tt.errors}, "github.com")
+			require.Len(t, results, 1)
+			if tt.wantErr {
+				require.ErrorContains(t, results[0].Err, "file lookup failed")
+				return
+			}
+			require.NoError(t, results[0].Err)
+			assert.Equal(t, sha, results[0].CommitOID)
+			assert.Equal(t, "github.com", results[0].Hostname)
+			if tt.file == "" {
+				assert.Empty(t, results[0].ActionYML)
+			} else {
+				assert.Equal(t, "runs:\n  using: node20\n", results[0].ActionYML)
+			}
+		})
+	}
+}
 func TestParseActionFileResponse_AnnotatedTagPeeled(t *testing.T) {
 	refs := []ActionFileRequest{
 		{Owner: "nodeselector", Repo: "actions-test-fixtures", Ref: "annotated-v1"},
@@ -348,6 +451,33 @@ func TestResolveActionFiles_AdaptiveSplit(t *testing.T) {
 	}
 	if tr.multiRejs == 0 {
 		t.Fatal("expected at least one multi-alias batch to be rejected (the split trigger)")
+	}
+}
+
+// TestResolveActionFiles_OutageIsNotSplit: a transport failure rejects every
+// half of a batch alike, so it costs one request, not one per split.
+func TestResolveActionFiles_OutageIsNotSplit(t *testing.T) {
+	calls := 0
+	tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, io.ErrUnexpectedEOF
+	})
+	c, err := New("github.com", WithClientTransport(tr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := make([]ActionFileRequest, 50)
+	for i := range refs {
+		refs[i] = ActionFileRequest{Owner: "actions", Repo: "checkout", Ref: fmt.Sprintf("v%d", i)}
+	}
+	results := c.ResolveActionFiles(context.Background(), refs)
+	if calls != 1 {
+		t.Fatalf("expected 1 request, got %d", calls)
+	}
+	for _, r := range results {
+		if !IsTransient(r.Err) {
+			t.Fatalf("expected a transient error, got %v", r.Err)
+		}
 	}
 }
 

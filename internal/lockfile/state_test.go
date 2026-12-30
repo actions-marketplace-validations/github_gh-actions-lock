@@ -3,18 +3,23 @@ package lockfile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/dep"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type fakeMetadataResolver struct{}
 
-func (fakeMetadataResolver) RepoIDs(_ context.Context, owner, repo string) (int64, int64, error) {
+func (fakeMetadataResolver) RepoIDs(_ context.Context, _, owner, repo string) (int64, int64, error) {
 	return 1, 2, nil
 }
 
@@ -120,7 +125,7 @@ func TestState_DoesNotMergeImplicitSHAEdges(t *testing.T) {
 
 	const sha = "1111111111111111111111111111111111111111"
 	symbolic := dep.Dependency{NWO: "owner/action", Ref: "v1", SHA: sha, HashAlgo: "sha1"}
-	shaParent := dep.Dependency{NWO: "owner/action", Ref: sha, SHA: sha, HashAlgo: "sha1"}
+	shaParent := dep.Dependency{NWO: "owner/action", Ref: sha, SHA: sha, Tag: "v1", HashAlgo: "sha1"}
 	child := dep.Dependency{
 		NWO: "actions/checkout", Ref: "v4",
 		SHA: "2222222222222222222222222222222222222222", HashAlgo: "sha1",
@@ -953,5 +958,338 @@ func TestState_TransitiveClosureGolden(t *testing.T) {
 	}
 	if string(raw) != golden {
 		t.Fatalf("lockfile content drifted from golden.\n--- got ---\n%s\n--- want ---\n%s", raw, golden)
+	}
+}
+
+func TestStateClosureIncludesTransitivePins(t *testing.T) {
+	dir := t.TempDir()
+	setupClosure(t, dir)
+	store, err := LoadState(dir, fakeMetadataResolver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	all := func(parserlock.Pin, parserlock.Action) bool { return true }
+	got := map[string]string{}
+	for _, lp := range store.Closure(".github/workflows/ci.yml", all) {
+		got[lp.Pin.String()] = lp.Parent
+	}
+	want := map[string]string{
+		"actions/setup-go@v6": "",
+		"actions/cache@v4":    "actions/setup-go@v6",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Closure() = %v, want %v", got, want)
+	}
+	if c := store.Closure(".github/workflows/missing.yml", all); len(c) != 0 {
+		t.Errorf("Closure(missing) = %v, want empty", c)
+	}
+	none := func(parserlock.Pin, parserlock.Action) bool { return false }
+	if c := store.Closure(".github/workflows/ci.yml", none); len(c) != 0 {
+		t.Errorf("Closure(stale roots) = %v, want empty: children of removed roots must not be walked", c)
+	}
+}
+
+// TestState_SetUnionsUsesAcrossRenames: two old names can dedup to one
+// canonical pin, and every old entry's recorded children must carry over.
+func TestState_SetUnionsUsesAcrossRenames(t *testing.T) {
+	store, err := LoadState(t.TempDir(), fakeMetadataResolver{})
+	if err != nil {
+		t.Fatalf("opening store: %v", err)
+	}
+	sha := "abc123abc123abc123abc123abc123abc123abc1"
+	store.file.Dependencies["old/a@v1"] = parserlock.Action{Ref: "v1", Commit: "sha1-" + sha, Uses: []string{"actions/cache@v4"}}
+	store.file.Dependencies["older/a@v1"] = parserlock.Action{Ref: "v1", Commit: "sha1-" + sha, Uses: []string{"actions/setup-go@v5"}}
+	store.file.Dependencies["stale/a@v1"] = parserlock.Action{Ref: "v1", Commit: "sha1-" + strings.Repeat("f", 40), Uses: []string{"evil/x@v1"}}
+
+	d := dep.Dependency{NWO: "new/a", Ref: "v1", Tag: "v1", SHA: sha, HashAlgo: "sha1", RenamedFrom: []string{"old/a@v1", "older/a@v1", "stale/a@v1"}, FromLock: true}
+	if err := store.Set(context.Background(), ".github/workflows/ci.yml", []dep.Dependency{d}, nil, nil); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	got := store.file.Dependencies["new/a@v1"].Uses
+	want := []string{"actions/cache@v4", "actions/setup-go@v5"}
+	if !slices.Equal(got, want) {
+		t.Errorf("uses = %v, want %v", got, want)
+	}
+}
+
+// TestStateClosureDirectPinIsNeverTransitive: a pin the workflow uses
+// directly is direct even when a composite listed before it also uses it.
+func TestStateClosureDirectPinIsNeverTransitive(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+	sha := "9ddf35b71a482be7d8922b28e8d00df16b77e315"
+	lock := "version: 'v0.0.3'\ndependencies:\n" +
+		"  'actions/checkout@" + sha + "':\n    ref: 'v4'\n    commit: 'sha1-" + sha + "'\n    owner_id: 1\n    repo_id: 1\n" +
+		"  'octo/composite@v1':\n    ref: 'v1'\n    commit: 'sha1-" + strings.Repeat("e", 40) + "'\n    owner_id: 1\n    repo_id: 2\n" +
+		"    uses:\n      - 'actions/checkout@" + sha + "'\n" +
+		"workflows:\n  '.github/workflows/ci.yml':\n    - 'octo/composite@v1'\n    - 'actions/checkout@" + sha + "'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".github", "workflows", "actions.lock"), []byte(lock), 0o600))
+	store, err := LoadState(dir, fakeMetadataResolver{})
+	require.NoError(t, err)
+
+	got := map[string]string{}
+	for _, lp := range store.Closure(".github/workflows/ci.yml", func(parserlock.Pin, parserlock.Action) bool { return true }) {
+		got[lp.Pin.String()] = lp.Parent
+	}
+	assert.Equal(t, map[string]string{"octo/composite@v1": "", "actions/checkout@" + sha: ""}, got)
+}
+
+func TestLoadStateCanonicalizesFullSHAs(t *testing.T) {
+	upper := strings.Repeat("A", 40)
+	lower := strings.Repeat("a", 40)
+	child := strings.Repeat("B", 40)
+	entry := func(key, ref, commit, uses string) string {
+		out := fmt.Sprintf("  '%s':\n    ref: '%s'\n    commit: 'sha1-%s'\n    owner_id: 1\n    repo_id: 2\n", key, ref, commit)
+		if uses != "" {
+			out += fmt.Sprintf("    uses:\n      - '%s'\n", uses)
+		}
+		return out
+	}
+	childEntry := entry("o/child@"+child, "v2", child, "")
+	load := func(t *testing.T, workflow string, entries ...string) (*State, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "actions.lock")
+		body := "version: 'v0.0.3'\nworkflows:\n  .github/workflows/ci.yml:\n    - '" + workflow + "'\ndependencies:\n" + strings.Join(entries, "")
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+		return LoadStateAt(path, nil)
+	}
+
+	t.Run("lowercases keys, refs, commits, uses and workflow roots", func(t *testing.T) {
+		store, err := load(t, "o/comp@"+upper, entry("O/Comp@"+upper, "v1", upper, "o/child@"+child), childEntry)
+		require.NoError(t, err)
+		file := store.File()
+		assert.Equal(t, []string{"o/comp@" + lower}, file.Workflows[".github/workflows/ci.yml"])
+		require.Contains(t, file.Dependencies, "o/comp@"+lower)
+		assert.Equal(t, "sha1-"+lower, file.Dependencies["o/comp@"+lower].Commit)
+		assert.Equal(t, []string{"o/child@" + strings.ToLower(child)}, file.Dependencies["o/comp@"+lower].Uses)
+		assert.Contains(t, file.Dependencies, "o/child@"+strings.ToLower(child))
+		require.NoError(t, store.Save())
+		raw, err := os.ReadFile(store.lockPath)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), upper)
+		assert.NotContains(t, string(raw), child)
+	})
+	t.Run("merges spellings of one entry", func(t *testing.T) {
+		store, err := load(t, "o/comp@"+lower, entry("o/comp@"+upper, "v1", upper, ""), entry("o/comp@"+lower, "v1", lower, ""))
+		require.NoError(t, err)
+		assert.Len(t, store.File().Dependencies, 1)
+	})
+	t.Run("merges spellings whose children are listed in another order", func(t *testing.T) {
+		twoChildren := func(key, commit, first, second string) string {
+			return entry(key, "v1", commit, first) + "      - '" + second + "'\n"
+		}
+		other := "o/other@v3"
+		store, err := load(t, "o/comp@"+lower,
+			twoChildren("o/comp@"+upper, upper, "o/child@"+child, other),
+			twoChildren("o/comp@"+lower, lower, other, "o/child@"+child),
+			childEntry, entry(other, "v3", lower, ""))
+		require.NoError(t, err)
+		assert.Len(t, store.File().Dependencies, 3)
+	})
+	t.Run("rejects spellings that disagree", func(t *testing.T) {
+		_, err := load(t, "o/comp@"+lower, entry("o/comp@"+upper, "v1", upper, ""), entry("o/comp@"+lower, "v2", lower, ""))
+		require.ErrorIs(t, err, ErrCorruptLockfile)
+		assert.ErrorContains(t, err, "spell one full SHA in different cases")
+	})
+	t.Run("keeps a recorded tag containing @", func(t *testing.T) {
+		store, err := load(t, "o/comp@v1", entry("o/comp@v1", "v1", upper, "o/child@"+child), entry("o/child@"+child, "predicate@2.0.0", child, ""))
+		require.NoError(t, err)
+		assert.Equal(t, "predicate@2.0.0", store.File().Dependencies["o/child@"+strings.ToLower(child)].Ref)
+	})
+	t.Run("rejects a ref containing @", func(t *testing.T) {
+		_, err := load(t, "o/comp@rel@1", entry("o/comp@rel@1", "rel@1", lower, ""))
+		require.ErrorIs(t, err, ErrCorruptLockfile)
+		assert.ErrorContains(t, err, "ref containing @")
+	})
+}
+
+func TestGraphFaults(t *testing.T) {
+	const wf = ".github/workflows/ci.yml"
+	sha := "sha1-" + strings.Repeat("a", 40)
+	all := func(parserlock.Pin, parserlock.Action) bool { return true }
+	tests := []struct {
+		name string
+		deps map[string]parserlock.Action
+		root []string
+		live func(parserlock.Pin, parserlock.Action) bool
+		want []GraphFault
+	}{
+		{
+			name: "a whole graph has none",
+			deps: map[string]parserlock.Action{"o/a@v1": {Commit: sha, Uses: []string{"o/b@v1"}}, "o/b@v1": {Commit: sha}},
+			root: []string{"o/a@v1"},
+		},
+		{
+			name: "a child with no entry",
+			deps: map[string]parserlock.Action{"o/a@v1": {Commit: sha, Uses: []string{"o/b@v1"}}},
+			root: []string{"o/a@v1"},
+			want: []GraphFault{{Parent: "o/a@v1", Child: "o/b@v1"}},
+		},
+		{
+			name: "a descendant with no entry",
+			deps: map[string]parserlock.Action{"o/a@v1": {Commit: sha, Uses: []string{"o/b@v1"}}, "o/b@v1": {Commit: sha, Uses: []string{"o/c@v1"}}},
+			root: []string{"o/a@v1"},
+			want: []GraphFault{{Parent: "o/b@v1", Child: "o/c@v1"}},
+		},
+		{
+			name: "a root with no entry",
+			root: []string{"o/a@v1"},
+			want: []GraphFault{{Child: "o/a@v1"}},
+		},
+		{
+			name: "a root the workflow no longer uses is skipped",
+			deps: map[string]parserlock.Action{"o/a@v1": {Commit: sha, Uses: []string{"o/b@v1"}}},
+			root: []string{"o/a@v1"},
+			live: func(parserlock.Pin, parserlock.Action) bool { return false },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			live := tt.live
+			if live == nil {
+				live = all
+			}
+			f := parserlock.File{Dependencies: tt.deps, Workflows: map[string][]string{wf: tt.root}}
+			assert.Equal(t, tt.want, GraphFaults(f, wf, live))
+		})
+	}
+}
+
+func TestState_SetReplacesUsesOfReadEntries(t *testing.T) {
+	const wf = ".github/workflows/ci.yml"
+	sha := strings.Repeat("a", 40)
+	comp := dep.Dependency{NWO: "o/comp", Ref: "v1", SHA: sha}
+	child := dep.Dependency{NWO: "o/child", Ref: "v2", SHA: sha}
+	stale := dep.Dependency{NWO: "o/stale", Ref: "v1", SHA: sha}
+	newStore := func(t *testing.T) *State {
+		t.Helper()
+		store, err := LoadState(t.TempDir(), fakeMetadataResolver{})
+		require.NoError(t, err)
+		require.NoError(t, store.Set(context.Background(), wf, []dep.Dependency{comp, stale},
+			dep.ParentMap{stale.Key(): {comp.Key()}}, map[string]bool{comp.Key(): true}))
+		require.NoError(t, store.Save())
+		store, err = LoadStateAt(store.lockPath, fakeMetadataResolver{})
+		require.NoError(t, err)
+		return store
+	}
+	fromLock := func(d dep.Dependency) dep.Dependency {
+		d.FromLock = true
+		return d
+	}
+	direct := map[string]bool{comp.Key(): true}
+	read := dep.ParentMap{child.Key(): {comp.Key()}}
+
+	t.Run("a read entry gets the edges its manifest has", func(t *testing.T) {
+		store := newStore(t)
+		require.NoError(t, store.Set(context.Background(), wf, []dep.Dependency{comp, child}, read, direct))
+		assert.Equal(t, []string{"o/child@v2"}, store.File().Dependencies["o/comp@v1"].Uses)
+	})
+	t.Run("an entry reused unread keeps its recorded edges", func(t *testing.T) {
+		store := newStore(t)
+		require.NoError(t, store.Set(context.Background(), wf, []dep.Dependency{fromLock(comp)}, nil, direct))
+		assert.Equal(t, []string{"o/stale@v1"}, store.File().Dependencies["o/comp@v1"].Uses)
+	})
+	t.Run("reads in several workflows union", func(t *testing.T) {
+		store := newStore(t)
+		other := dep.Dependency{NWO: "o/other", Ref: "v1", SHA: sha}
+		require.NoError(t, store.Set(context.Background(), wf, []dep.Dependency{comp, child}, read, direct))
+		require.NoError(t, store.Set(context.Background(), ".github/workflows/b.yml", []dep.Dependency{comp, other},
+			dep.ParentMap{other.Key(): {comp.Key()}}, direct))
+		assert.Equal(t, []string{"o/child@v2", "o/other@v1"}, store.File().Dependencies["o/comp@v1"].Uses)
+	})
+	t.Run("an entry also reused unread keeps its recorded edges, whatever the order", func(t *testing.T) {
+		for _, readFirst := range []bool{true, false} {
+			store := newStore(t)
+			sets := []func() error{
+				func() error {
+					return store.Set(context.Background(), wf, []dep.Dependency{comp, child}, read, direct)
+				},
+				func() error {
+					return store.Set(context.Background(), ".github/workflows/b.yml", []dep.Dependency{fromLock(comp)}, nil, direct)
+				},
+			}
+			if !readFirst {
+				slices.Reverse(sets)
+			}
+			for _, set := range sets {
+				require.NoError(t, set())
+			}
+			assert.Equal(t, []string{"o/child@v2", "o/stale@v1"}, store.File().Dependencies["o/comp@v1"].Uses, "readFirst=%v", readFirst)
+		}
+	})
+	t.Run("a rediscovered entry the graph lost drops its obsolete edges", func(t *testing.T) {
+		store := newStore(t)
+		obsolete := dep.Dependency{NWO: "o/obsolete", Ref: "v1", SHA: sha}
+		require.NoError(t, store.Set(context.Background(), wf, []dep.Dependency{comp, child, obsolete},
+			dep.ParentMap{child.Key(): {comp.Key()}, obsolete.Key(): {child.Key()}}, direct))
+		require.NoError(t, store.Save())
+		store, err := LoadStateAt(store.lockPath, fakeMetadataResolver{})
+		require.NoError(t, err)
+		delete(store.file.Dependencies, "o/comp@v1")
+
+		require.NoError(t, store.Set(context.Background(), wf, []dep.Dependency{comp, child}, read, direct))
+		assert.Empty(t, store.File().Dependencies["o/child@v2"].Uses)
+	})
+}
+
+// TestState_SetDropsSelfEdgeFromSpellings: two spellings of one key name one
+// entry, so an edge between them must not become a self-edge the parser
+// rejects as a cycle.
+func TestState_SetDropsSelfEdgeFromSpellings(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+	store, err := LoadState(dir, fakeMetadataResolver{})
+	require.NoError(t, err)
+	const sha = "cccccccccccccccccccccccccccccccccccccccc"
+	lower := dep.Dependency{NWO: "o/comp", Ref: "v1", SHA: sha, HashAlgo: "sha1"}
+	upper := dep.Dependency{NWO: "O/Comp", Ref: "v1", SHA: sha, HashAlgo: "sha1"}
+
+	require.NoError(t, store.Set(context.Background(), ".github/workflows/ci.yml",
+		[]dep.Dependency{lower, upper},
+		dep.ParentMap{upper.Key(): {lower.Key()}},
+		map[string]bool{lower.Key(): true}))
+
+	assert.Empty(t, store.File().Dependencies["o/comp@v1"].Uses)
+	require.NoError(t, store.Save())
+	_, err = LoadState(dir, fakeMetadataResolver{})
+	require.NoError(t, err)
+}
+
+func TestUsesCycle(t *testing.T) {
+	entries := func(edges map[string][]string) map[string]parserlock.Action {
+		out := map[string]parserlock.Action{}
+		for k, uses := range edges {
+			out[k] = parserlock.Action{Uses: uses}
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		edges map[string][]string
+		want  []string
+	}{
+		"acyclic diamond": {
+			edges: map[string][]string{"o/a@v1": {"o/b@v1", "o/c@v1"}, "o/b@v1": {"o/d@v1"}, "o/c@v1": {"o/d@v1"}, "o/d@v1": nil},
+		},
+		"self-edge": {
+			edges: map[string][]string{"o/a@v1": {"o/a@v1"}},
+			want:  []string{"o/a@v1", "o/a@v1"},
+		},
+		"two hops": {
+			edges: map[string][]string{"o/a@v1": {"o/b@v1"}, "o/b@v1": {"o/a@v1"}},
+			want:  []string{"o/a@v1", "o/b@v1", "o/a@v1"},
+		},
+		"below the root": {
+			edges: map[string][]string{"o/a@v1": {"o/b@v1"}, "o/b@v1": {"o/c@v1"}, "o/c@v1": {"o/b@v1"}},
+			want:  []string{"o/b@v1", "o/c@v1", "o/b@v1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := parserlock.File{
+				Workflows:    map[string][]string{"ci.yml": {"o/a@v1"}},
+				Dependencies: entries(tc.edges),
+			}
+			assert.Equal(t, tc.want, UsesCycle(f, "ci.yml"))
+		})
 	}
 }

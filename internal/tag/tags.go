@@ -4,9 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
-	"time"
 
-	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/ghapi"
 	"github.com/github/gh-actions-lock/internal/syncmap"
 	"golang.org/x/sync/singleflight"
@@ -53,17 +51,13 @@ type Lister struct {
 	tagCache     syncmap.Map[ghapi.Repo, []Info]
 	repoCache    syncmap.Map[ghapi.Repo, *RepoInfo]
 	releaseDates syncmap.Map[ghapi.Repo, map[string]string] // owner/repo → tag → published_at
-	cooldown     CooldownConfig
 	tagsSF       singleflight.Group
 	repoSF       singleflight.Group
 }
 
-// NewLister creates a Lister with the given API client and cooldown config.
-func NewLister(client *ghapi.Client, cooldown CooldownConfig) *Lister {
-	return &Lister{
-		client:   client,
-		cooldown: cooldown,
-	}
+// NewLister creates a Lister with the given API client.
+func NewLister(client *ghapi.Client) *Lister {
+	return &Lister{client: client}
 }
 
 // ListTags fetches tags for an action repo, enriched with release metadata.
@@ -100,7 +94,7 @@ func (tl *Lister) ListTags(ctx context.Context, owner, repo string) ([]Info, err
 				tags[i].IsRelease = ri.IsRelease
 				tags[i].IsImmutable = ri.IsImmutable
 			}
-			if sv, ok := parserlock.ParseSemVer(tags[i].Name); ok {
+			if sv, ok := ParseVersion(tags[i].Name); ok {
 				tags[i].IsMajor = sv.IsMajorOnly()
 			}
 		}
@@ -113,9 +107,15 @@ func (tl *Lister) ListTags(ctx context.Context, owner, repo string) ([]Info, err
 			// Semver-aware ordering so v10 sorts ahead of v9 (string
 			// compare would invert them). Non-semver tags fall back to
 			// lexical and sort after semver tags.
-			svi, oki := parserlock.ParseSemVer(tags[i].Name)
-			svj, okj := parserlock.ParseSemVer(tags[j].Name)
+			svi, oki := ParseVersion(tags[i].Name)
+			svj, okj := ParseVersion(tags[j].Name)
 			if oki && okj {
+				// Keep each family together, unprefixed first, so another
+				// family's higher numbers can't push it out of the
+				// three-suggestion cap.
+				if fi, fj := Family(svi), Family(svj); fi != fj {
+					return fi < fj
+				}
 				if svi.Greater(svj) {
 					return true
 				}
@@ -152,30 +152,6 @@ func (tl *Lister) LookupTag(ctx context.Context, owner, repo, tagName string) *I
 		}
 	}
 	return nil
-}
-
-// LatestStableTag returns the latest non-major stable tag that passes cooldown.
-// It skips major-only tags (e.g. "v4"), pre-release tags, and tags younger
-// than the cooldown period. Returns ("", nil) if no suitable tag is found.
-func (tl *Lister) LatestStableTag(ctx context.Context, owner, repo string) (string, error) {
-	all, err := tl.ListTags(ctx, owner, repo)
-	if err != nil {
-		return "", err
-	}
-	for _, t := range all {
-		if t.IsMajor {
-			continue
-		}
-		sv, ok := parserlock.ParseSemVer(t.Name)
-		if !ok || sv.Rest != "" {
-			continue // skip pre-release, non-semver
-		}
-		if tl.isTagTooNew(owner, repo, t.Name) {
-			continue
-		}
-		return t.Name, nil
-	}
-	return "", nil
 }
 
 func (tl *Lister) fetchTags(ctx context.Context, owner, repo string) ([]Info, error) {
@@ -231,24 +207,6 @@ func (tl *Lister) ReleaseDate(owner, repo, tag string) string {
 		return dates[tag]
 	}
 	return ""
-}
-
-// isTagTooNew returns true if the tag's release date is younger than the cooldown period.
-// Tags without a known release date are never filtered (we can't determine their age).
-func (tl *Lister) isTagTooNew(owner, repo, tag string) bool {
-	days := tl.cooldown.CooldownDays(owner, repo)
-	if days <= 0 {
-		return false
-	}
-	isoDate := tl.ReleaseDate(owner, repo, tag)
-	if isoDate == "" {
-		return false
-	}
-	t, err := time.Parse(time.RFC3339, isoDate)
-	if err != nil {
-		return false
-	}
-	return time.Since(t) < time.Duration(days)*24*time.Hour
 }
 
 // GetRepoInfo fetches repository visibility and default branch. Cached per

@@ -1,10 +1,10 @@
 package pin
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/dep"
@@ -24,7 +24,6 @@ type PlanOptions struct {
 	Pool      *pinpool.Pool
 	RepoOwner string // for same-owner narrowing skip
 	RepoName  string
-	Version   string // CLI version for the record
 	// NoNarrow disables tag narrowing: mutable version refs (v4, v3.1)
 	// are kept as the lock comment instead of being resolved to full
 	// patch tags (v4.2.1). Bare-SHA reverse lookup still applies.
@@ -45,12 +44,16 @@ type PlanOptions struct {
 	// workflow directory, define this run's mutation authority.
 	PartialScan bool
 
-	// prevImpreciseNWO is computed once in Plan() from the global lockfile
-	// state. It holds lowercased NWOs that are already recorded with a
-	// non-full-semver ref anywhere in the lockfile. Narrowing is skipped
+	// prevImpreciseFamily is computed once in Plan() from the global
+	// lockfile state. It holds the familyKeys already recorded with a
+	// non-full-semver direct ref anywhere in the lockfile. Narrowing is skipped
 	// for these to respect the user's prior precision choice and avoid
 	// creating duplicate dep entries at different ref granularities.
-	prevImpreciseNWO map[string]bool
+	prevImpreciseFamily map[string]bool
+
+	// retainedLockTargets excludes pins orphaned by this run's stale-ref
+	// pruning, while retaining pins needed by unscanned or skipped workflows.
+	retainedLockTargets map[string]bool
 
 	// OnProgress is called at each phase boundary with a human-readable
 	// label (e.g. "Resolving actions/checkout"). Nil means no progress.
@@ -61,10 +64,7 @@ type PlanOptions struct {
 // every pin action to take. It does network reads (resolve, reverse
 // lookup, reachability) but no disk writes.
 func Plan(ctx context.Context, report *checks.Report, opts PlanOptions) (*Record, error) {
-	rec := &Record{
-		Version: opts.Version,
-		Created: time.Now(),
-	}
+	rec := &Record{}
 
 	type indexedWR struct {
 		idx int
@@ -75,15 +75,17 @@ func Plan(ctx context.Context, report *checks.Report, opts PlanOptions) (*Record
 		items[i] = indexedWR{idx: i, wr: wr}
 	}
 
-	// Build set of NWOs recorded with a non-semver ref as a *direct* pin.
+	// Build the set of repo tag families recorded with a non-semver ref as
+	// a *direct* pin.
 	// Checked across all workflows (not per-WF) so two workflows referencing
 	// the same action settle on the same ref precision — avoiding duplicate
 	// dep entries in the lockfile. Transitive pins are excluded: their ref is
 	// the composite author's choice, is never narrowed, and would otherwise
 	// permanently veto narrowing every direct use of the same NWO.
-	if opts.prevImpreciseNWO == nil && opts.Store != nil {
-		opts.prevImpreciseNWO = impreciseDirectNWOs(opts.Store)
+	if opts.prevImpreciseFamily == nil && opts.Store != nil {
+		opts.prevImpreciseFamily = impreciseDirectFamilies(opts.Store)
 	}
+	opts.retainedLockTargets = retainedLockTargets(report, opts)
 	results := make([]planResult, len(report.Workflows))
 	var planErr error
 	poolErr := pinpool.RunTyped(opts.Pool, ctx, "Planning pins",
@@ -97,6 +99,9 @@ func Plan(ctx context.Context, report *checks.Report, opts PlanOptions) (*Record
 			if err != nil {
 				return fmt.Errorf("planning %s: %w", iwr.wr.Path, err)
 			}
+			for i := range pr.wplans {
+				respellRewrites(&pr.wplans[i], iwr.wr.SHASpellings)
+			}
 			results[iwr.idx] = pr
 			return nil
 		},
@@ -105,7 +110,7 @@ func Plan(ctx context.Context, report *checks.Report, opts PlanOptions) (*Record
 		planErr = poolErr
 	}
 
-	targetSHAs := make(map[string]string)
+	targets := make(map[string]string)
 	for _, pr := range results {
 		for _, entry := range pr.entries {
 			if planErr != nil || entry.SHA == "" ||
@@ -113,11 +118,12 @@ func Plan(ctx context.Context, report *checks.Report, opts PlanOptions) (*Record
 				continue
 			}
 			key := strings.ToLower(entry.NWO) + "@" + entry.Ref
-			if sha, ok := targetSHAs[key]; ok && !strings.EqualFold(sha, entry.SHA) {
-				planErr = fmt.Errorf("conflicting planned target %s resolves to both %s and %s", key, sha, entry.SHA)
+			target := entry.Hostname + "/" + entry.SHA
+			if previous, ok := targets[key]; ok && !strings.EqualFold(previous, target) {
+				planErr = fmt.Errorf("conflicting planned target %s resolves to both %s and %s", key, previous, target)
 				continue
 			}
-			targetSHAs[key] = entry.SHA
+			targets[key] = target
 		}
 		rec.Entries = append(rec.Entries, pr.entries...)
 		rec.Workflows = append(rec.Workflows, pr.wplans...)
@@ -134,7 +140,7 @@ type planResult struct {
 func planWorkflow(ctx context.Context, wr checks.WorkflowReport, opts PlanOptions, status func(string)) (planResult, error) {
 	var entries []Entry
 	var wplans []WorkflowPlan
-	if wr.SkipCommit {
+	if wr.SkipCommit || wr.BlockingResolverError {
 		return planResult{entries: verifiedEntries(wr.Inventory, wr.Path)}, nil
 	}
 	for _, finding := range wr.Findings {
@@ -149,29 +155,28 @@ func planWorkflow(ctx context.Context, wr checks.WorkflowReport, opts PlanOption
 	// Drop stale inventory entries so a re-pin converges: the orphan leaves
 	// workflows[path] and Save's GC removes its dependencies[] entry.
 	inventory := pruneStaleInventory(wr.Inventory, wr.Findings, opts.AcceptMoved, opts.Relock)
-	repinMoved := repinsMoved(opts) && wr.CountByCategory(checks.RefMoved) > 0
+	// --relock and --accept-moved rebuild the workflow's whole closure from
+	// live manifests, even when no ref moved.
+	rebuild := repinsMoved(opts)
 
-	if !wr.NeedsAttention() && !repinMoved {
+	if !wr.NeedsAttention() && !rebuild {
 		entries = verifiedEntries(inventory, wr.Path)
 		rw := narrowVerifiedEntries(ctx, entries, opts, rewriteRefs)
-		if err := rejectPartialSelfActionRewrites(opts, wr.SelfActionRefs, rw); err != nil {
-			return planResult{}, err
-		}
-		wplans = append(wplans, WorkflowPlan{Path: wr.Path, Rewrites: rw, SelfActionFiles: wr.SelfActionFiles})
+		wplans = append(wplans, WorkflowPlan{Path: wr.Path, Rewrites: rw})
 		return planResult{entries: entries, wplans: wplans}, nil
 	}
 
 	// --relock must not rewrite a workflow that still carries an
-	// unreachable-pin finding: re-resolving a moved sibling pulls the whole
-	// tree (including the possibly-tampered unreachable dep, which may be
-	// transitive and absent from the direct-only inventory) through
-	// ResolveAllRecursive, and buildPinnedEntries would commit it at a live
-	// SHA before the hard-error gate runs. Leave the workflow untouched from
-	// its original inventory; the unreachable-pin error still fails the run.
+	// unreachable-pin finding: the rebuild pulls the whole tree (including
+	// the possibly-tampered unreachable dep, which may be transitive and
+	// absent from the direct-only inventory) through ResolveAllRecursive,
+	// and buildPinnedEntries would commit it at a live SHA before the
+	// hard-error gate runs. Leave the workflow untouched from its original
+	// inventory; the unreachable-pin error still fails the run.
 	// --accept-moved deliberately accepts these, so it is exempt.
-	if opts.Relock && !opts.AcceptMoved && wr.CountByCategory(checks.UnreachablePin) > 0 && repinMoved {
+	if relockKeepsUnreachable(opts, wr) {
 		entries = verifiedEntries(wr.Inventory, wr.Path)
-		wplans = append(wplans, WorkflowPlan{Path: wr.Path, SelfActionFiles: wr.SelfActionFiles})
+		wplans = append(wplans, WorkflowPlan{Path: wr.Path})
 		return planResult{entries: entries, wplans: wplans}, nil
 	}
 
@@ -179,35 +184,38 @@ func planWorkflow(ctx context.Context, wr checks.WorkflowReport, opts PlanOption
 	unrecordedRefs, inventorySHA := partitionByInventory(inventory, wr.ActionRefs)
 	entries = verifiedEntries(inventory, wr.Path)
 
-	// A moved *transitive* dep is pruned from inventory but is not a direct
-	// ActionRef, so partitionByInventory marks nothing unrecorded and the
-	// verified fast path would silently drop it instead of bumping it. Force
-	// the workflow's direct roots through recursive resolution so the moved
-	// transitive is re-pinned to its current SHA.
-	if len(unrecordedRefs) == 0 && repinMoved {
+	// A rebuild resolves every root recursively, so moved transitive deps
+	// are re-pinned and every composite's edges are read from its manifest.
+	recorded := make(map[string]dep.Dependency, len(inventory))
+	for _, inv := range inventory {
+		recorded[checks.PruneKey(inv.Dep.NWO, inv.Dep.Ref, inv.Dep.SHA)] = inv.Dep
+	}
+	if rebuild {
 		unrecordedRefs, inventorySHA = partitionByInventory(nil, wr.ActionRefs)
 		entries = verifiedEntries(nil, wr.Path)
 	}
 
 	if len(unrecordedRefs) == 0 {
 		rw := narrowVerifiedEntries(ctx, entries, opts, rewriteRefs)
-		if err := rejectPartialSelfActionRewrites(opts, wr.SelfActionRefs, rw); err != nil {
-			return planResult{}, err
-		}
-		wplans = append(wplans, WorkflowPlan{Path: wr.Path, Rewrites: rw, SelfActionFiles: wr.SelfActionFiles})
+		wplans = append(wplans, WorkflowPlan{Path: wr.Path, Rewrites: rw})
 		return planResult{entries: entries, wplans: wplans}, nil
 	}
 
 	// Resolve live state for unrecorded refs only.
 	status("resolving " + wr.Path)
 	deps, parentMap, resolveErr := opts.Resolver.ResolveAllRecursive(ctx, unrecordedRefs)
+	// `./…` uses inside remote composites are never followed; diagnose
+	// reports them.
+	_, resolveErr = resolve.SplitLocalPaths(resolveErr)
 	if resolveErr != nil {
-		entries = append(entries, unresolvedEntries(wr, unrecordedRefs, deps, resolveErr)...)
-		if len(deps) == 0 {
-			wplans = append(wplans, WorkflowPlan{Path: wr.Path, SelfActionFiles: wr.SelfActionFiles})
-			return planResult{entries: entries, wplans: wplans}, nil
+		// A resolved root is not pinnable when its transitive graph is incomplete.
+		for _, ref := range unrecordedRefs {
+			entries = append(entries, Entry{
+				NWO: ref.NWO(), Ref: ref.Ref, Resolution: Unresolved,
+				Reason: "resolution failed: " + resolveErr.Error(), Workflows: []string{wr.Path},
+			})
 		}
-		// Fall through with partial deps to pin what we can.
+		return planResult{entries: entries}, nil
 	}
 
 	// Root refs are recorded directly under the workflow in the lockfile.
@@ -222,12 +230,35 @@ func planWorkflow(ctx context.Context, wr checks.WorkflowReport, opts PlanOption
 	status("pinning " + wr.Path)
 	rewrites := make(map[string]string)
 	preservedDeps := make(map[int]bool)
+	// A use a composite also declares keeps its ref: the composite's edge
+	// and entry must name what its manifest names.
+	for i, d := range deps {
+		if _, declared := parentMap[d.Key()]; declared {
+			preservedDeps[i] = true
+		}
+	}
 
-	narrowDirectDeps(ctx, opts, deps, rewriteTracker, rewrites, preservedDeps)
+	narrowDirectDeps(ctx, opts, deps, parentMap, rewriteTracker, rewrites, preservedDeps)
+	reRecorded := preserveReRecorded(opts, deps, preservedDeps)
+	// A rebuild leaves a root still at its recorded commit as a run that
+	// trusts the lock would: its `uses:` and recorded ref stay.
+	settled := make(map[int]bool)
+	for i := range deps {
+		d := &deps[i]
+		inv, ok := recorded[checks.PruneKey(d.NWO, d.Ref, d.SHA)]
+		if !rebuild || !ok || !rewriteTracker.IsDirect(i) {
+			continue
+		}
+		preservedDeps[i] = true
+		if !reRecorded[d.Key()] {
+			d.Tag, d.Branch = inv.Tag, inv.Branch
+			settled[i] = true
+		}
+	}
 
 	// ReverseLookup canonicalizes each dep's ref while preserving the tags
 	// narrowing chose and transitive deps' declared refs.
-	rlRewrites, lookupIssues, err := reverseLookupRewrites(ctx, opts, wr, deps, rewriteTracker, preservedDeps)
+	rlRewrites, lookupIssues, err := reverseLookupRewrites(ctx, opts, wr, deps, rewriteTracker, preservedDeps, settled)
 	if err != nil {
 		return planResult{}, err
 	}
@@ -244,6 +275,7 @@ func planWorkflow(ctx context.Context, wr checks.WorkflowReport, opts PlanOption
 				Issue:      "reverse-lookup",
 				Reason:     issue.Message,
 				Workflows:  []string{wr.Path},
+				RequiredBy: parentMap[issue.NWO+"@"+issue.Ref],
 			})
 			skip[issue.Index] = true
 		}
@@ -287,83 +319,143 @@ func planWorkflow(ctx context.Context, wr checks.WorkflowReport, opts PlanOption
 			rewrites[k] = v
 		}
 	}
-	if err := rejectPartialSelfActionRewrites(opts, wr.SelfActionRefs, rewrites); err != nil {
-		return planResult{}, err
+	// Renames follow repository identity, not SHA: the resolver already kept
+	// the written name of any repository an action file spells either way.
+	required := transferRewrites(deps, rootTracker, wr.ActionRefs, rewrites)
+
+	// Build entries for all pinned deps (skip any already emitted from inventory).
+	pinned := buildPinnedEntries(opts, wr, deps, parentMap, rootTracker, inventorySHA)
+	for i := range pinned {
+		pinned[i].ReRecorded = reRecorded[pinned[i].NWO+"@"+pinned[i].Ref]
 	}
+	entries = append(entries, splitSharedSHAUses(ctx, pinned, opts, rewriteRefs, rewrites)...)
+
 	if len(rewrites) > 0 {
 		wplans = append(wplans, WorkflowPlan{
-			Path:            wr.Path,
-			Rewrites:        rewrites,
-			SelfActionFiles: wr.SelfActionFiles,
+			Path:             wr.Path,
+			Rewrites:         rewrites,
+			RequiredRewrites: required,
 		})
 	} else if len(wplans) == 0 {
 		// Keep the workflow in the plan so its lockfile entry is updated.
-		wplans = append(wplans, WorkflowPlan{Path: wr.Path, SelfActionFiles: wr.SelfActionFiles})
+		wplans = append(wplans, WorkflowPlan{Path: wr.Path})
 	}
 
-	// Build entries for all pinned deps (skip any already emitted from inventory).
-	entries = append(entries, buildPinnedEntries(opts, wr, deps, parentMap, rootTracker, inventorySHA)...)
-
-	// Record findings that are informational (ref-moved, misleading-sha).
-	entries = append(entries, informationalEntries(wr, opts)...)
+	// Record findings that are informational (misleading-sha).
+	entries = append(entries, informationalEntries(wr)...)
 
 	return planResult{entries: entries, wplans: wplans}, nil
 }
 
-func rejectPartialSelfActionRewrites(opts PlanOptions, selfActionRefs []parserlock.ActionRef, rewrites map[string]string) error {
-	if !opts.PartialScan || len(rewrites) == 0 {
-		return nil
-	}
-	selfKeys := actionRefKeys(selfActionRefs)
-	for oldUses := range rewrites {
-		ref := parserlock.ParseActionRef(oldUses)
-		if ref == nil {
+// splitSharedSHAUses gives the workflow's own full-SHA use of a key a
+// composite also declares the rewrite a run from the lockfile gives it
+// (narrowVerifiedEntries), so one run converges (#310). The shared entry
+// keeps the SHA for the composite's edge and stops being a workflow root.
+// Version refs need no split: the kept ref becomes the recorded precision,
+// which later runs respect.
+func splitSharedSHAUses(ctx context.Context, entries []Entry, opts PlanOptions, rewriteRefs []parserlock.ActionRef, rewrites map[string]string) []Entry {
+	var shared []int
+	var uses []Entry
+	for i, e := range entries {
+		if !e.Direct || len(e.RequiredBy) == 0 || !parserlock.IsFullSha(e.Ref) {
 			continue
 		}
-		key := strings.ToLower(ref.Owner+"/"+ref.Repo) + "@" + ref.Ref
-		if selfKeys[key] {
-			return fmt.Errorf("cannot rewrite %s in a shared local action during a partial workflow scan; scan all workflows", key)
-		}
+		use := e
+		use.RequiredBy = nil
+		shared = append(shared, i)
+		uses = append(uses, use)
 	}
-	return nil
+	if len(uses) == 0 {
+		return entries
+	}
+	for k, v := range narrowVerifiedEntries(ctx, uses, opts, rewriteRefs) {
+		rewrites[k] = v
+	}
+	for j, use := range uses {
+		if use.Ref == entries[shared[j]].Ref {
+			continue
+		}
+		entries[shared[j]].Direct = false
+		entries = append(entries, use)
+	}
+	return entries
 }
 
-// unresolvedEntries flags findings whose refs were attempted but failed to
-// resolve. On a partial failure deps holds the refs that did resolve, so only
-// the genuine misses (attempted and not in deps) are marked Unresolved.
-func unresolvedEntries(wr checks.WorkflowReport, unrecordedRefs []parserlock.ActionRef, deps []dep.Dependency, resolveErr error) []Entry {
-	resolved := make(map[string]bool, len(deps))
-	for _, d := range deps {
-		resolved[strings.ToLower(d.NWO+"@"+d.Ref)] = true
+// respellRewrites keys planned rewrites of a full-SHA `uses:` by the
+// spelling the source has, since planning keys them by the lowercase one.
+func respellRewrites(wp *WorkflowPlan, spellings map[string]string) {
+	for source, canon := range spellings {
+		if target, ok := workflowfile.LookupRewrite(canon, wp.Rewrites); ok {
+			wp.Rewrites[source] = target
+		}
+		if required, ok := wp.RequiredRewrites[canon]; ok {
+			wp.RequiredRewrites[source] = required
+			delete(wp.RequiredRewrites, canon)
+		}
 	}
-	attempted := make(map[string]bool, len(unrecordedRefs))
-	for _, ref := range unrecordedRefs {
-		attempted[strings.ToLower(ref.Owner+"/"+ref.Repo+"@"+ref.Ref)] = true
+}
+
+// transferRewrites moves each redirected root's `uses:` in this workflow
+// to the canonical repository.
+func transferRewrites(deps []dep.Dependency, rootTracker lockfile.DirectTracker, sources []parserlock.ActionRef, rewrites map[string]string) map[string]string {
+	written := make(map[string]bool, len(sources))
+	for _, ref := range sources {
+		written[ref.FullName()+"@"+ref.Ref] = true
 	}
-	var out []Entry
-	for _, f := range wr.Findings {
-		if f.ActionRef == nil {
+	var required map[string]string
+	for i, d := range deps {
+		if !rootTracker.IsDirect(i) {
 			continue
 		}
-		key := strings.ToLower(f.ActionRef.Owner + "/" + f.ActionRef.Repo + "@" + f.ActionRef.Ref)
-		if !attempted[key] || resolved[key] {
+		for _, ref := range d.OriginalRefs {
+			oldUse := ref.FullName() + "@" + ref.Ref
+			if !written[oldUse] {
+				continue
+			}
+			newUse := d.NWO
+			if ref.Path != "" {
+				newUse += "/" + ref.Path
+			}
+			if required == nil {
+				required = map[string]string{}
+			}
+			rewrites[oldUse] = newUse + "@" + d.Ref
+			required[oldUse] = rewrites[oldUse]
+		}
+	}
+	return required
+}
+
+// preserveReRecorded keeps the `uses:` of each full-SHA pin whose entry
+// recorded the SHA itself as its ref: the run only re-records the entry's
+// tag or branch. It returns the keys of those deps.
+func preserveReRecorded(opts PlanOptions, deps []dep.Dependency, preservedDeps map[int]bool) map[string]bool {
+	out := map[string]bool{}
+	if opts.Store == nil {
+		return out
+	}
+	for i, d := range deps {
+		if !parserlock.IsFullSha(d.Ref) {
 			continue
 		}
-		out = append(out, Entry{
-			NWO:        f.ActionRef.Owner + "/" + f.ActionRef.Repo,
-			Ref:        f.ActionRef.Ref,
-			Resolution: Unresolved,
-			Issue:      string(f.Category),
-			Reason:     fmt.Sprintf("resolution failed: %s", resolveErr),
-			Workflows:  []string{wr.Path},
-		})
+		// A redirect names the repository by its new name; the entry may
+		// still be recorded under the name the workflow uses.
+		owner, repo := d.OwnerRepo()
+		recorded := opts.Store.RecordsOwnSHA(owner, repo, d.Ref)
+		for _, orig := range d.OriginalRefs {
+			recorded = recorded || opts.Store.RecordsOwnSHA(orig.Owner, orig.Repo, d.Ref)
+		}
+		if recorded {
+			preservedDeps[i] = true
+			out[d.Key()] = true
+		}
 	}
 	return out
 }
 
 // narrowDirectDeps rewrites direct partial semver refs to exact patch tags,
 // leaving bare SHA and transitive refs for reverse lookup.
-func narrowDirectDeps(ctx context.Context, opts PlanOptions, deps []dep.Dependency, directTracker lockfile.DirectTracker, rewrites map[string]string, preservedDeps map[int]bool) {
+func narrowDirectDeps(ctx context.Context, opts PlanOptions, deps []dep.Dependency, parentMap dep.ParentMap, directTracker lockfile.DirectTracker, rewrites map[string]string, preservedDeps map[int]bool) {
 	if opts.Tagger == nil {
 		return
 	}
@@ -373,7 +465,7 @@ func narrowDirectDeps(ctx context.Context, opts PlanOptions, deps []dep.Dependen
 		// is the composite author's choice and never appears in our
 		// workflow YAML. Narrowing it is pure churn and can invent refs
 		// the composite never declared, so leave it verbatim.
-		if !directTracker.IsDirect(i) {
+		if !directTracker.IsDirect(i) || preservedDeps[i] {
 			continue
 		}
 		owner, repo := dep.OwnerRepo()
@@ -390,20 +482,20 @@ func narrowDirectDeps(ctx context.Context, opts PlanOptions, deps []dep.Dependen
 		}
 
 		// Narrow to a full semver patch tag when the ref is already
-		// version-shaped but imprecise (v4, v3.1). Non-version refs like
-		// `main`, `canary`, or `releases/v4` are intentional — narrowing
-		// them risks picking up unrelated semver tags from the repo.
+		// version-shaped but imprecise (v4, v3.1, actions/verify/v0).
+		// Non-version refs like `main` or `canary` are intentional, and
+		// narrowing stays inside the ref's tag-prefix family so it never
+		// picks up unrelated semver tags from the repo.
 		// Skip if --no-narrow or if the lockfile already recorded this
 		// dep without a full semver ref (respect prior precision choice).
-		nwoLower := strings.ToLower(dep.NWO)
-		if opts.NoNarrow || opts.prevImpreciseNWO[nwoLower] {
+		if opts.NoNarrow {
 			continue
 		}
-		sv, ok := parserlock.ParseSemVer(dep.Ref)
+		sv, ok := tag.ParseVersion(dep.Ref)
 		if !ok {
 			continue
 		}
-		if sv.IsFull() {
+		if sv.IsFull() || opts.prevImpreciseFamily[familyKey(dep.NWO, sv)] {
 			continue
 		}
 
@@ -413,75 +505,108 @@ func narrowDirectDeps(ctx context.Context, opts PlanOptions, deps []dep.Dependen
 		}
 		oldUses := dep.NWO + "@" + dep.Ref
 		newUses := dep.NWO + "@" + patchTag
+		// Narrowing onto another entry's key merges the two; skip it when
+		// the merged entry would reach itself through other entries.
+		if mergeMakesCycle(parentMap, oldUses, newUses) {
+			continue
+		}
 		rewrites[oldUses] = newUses
 		dep.Ref = patchTag
 		preservedDeps[i] = true
 	}
 }
 
-// reverseLookupRewrites canonicalizes dep refs via ReverseLookup (SHA -> tag/
-// branch), restoring refs that narrowing or a transitive dep already fixed.
-// Returns the rewrites map, indices of unresolvable deps, and any hard error.
-func reverseLookupRewrites(ctx context.Context, opts PlanOptions, wr checks.WorkflowReport, deps []dep.Dependency, directTracker lockfile.DirectTracker, preservedDeps map[int]bool) (map[string]string, []resolve.LookupIssue, error) {
-	// Save narrowed refs before ReverseLookup - it may overwrite dep.Ref
-	// with a branch name, but we want to keep the semver tag narrowing chose.
-	preservedRefs := make(map[int]string)
-	preservedKeys := make(map[string]bool)
-	for i := range deps {
-		if preservedDeps[i] {
-			preservedRefs[i] = deps[i].Ref
-			preservedKeys[deps[i].Key()] = true
+// mergeMakesCycle reports whether merging dep keys a and b into one entry
+// would close a `uses:` cycle through other entries: one reaches the other
+// by a path of two or more edges. A direct edge between them becomes a
+// self-edge, which the lockfile drops.
+func mergeMakesCycle(parentMap dep.ParentMap, a, b string) bool {
+	norm := func(key string) string {
+		nwo, ref, _ := strings.Cut(key, "@")
+		return strings.ToLower(nwo) + "@" + lockfile.CanonicalRef(ref)
+	}
+	children := make(map[string][]string, len(parentMap))
+	for child, parents := range parentMap {
+		for _, p := range parents {
+			children[norm(p)] = append(children[norm(p)], norm(child))
 		}
 	}
-
-	// Snapshot transitive deps' declared refs before ReverseLookup mutates
-	// them. We restore symbolic refs (tags/branches) afterward but let
-	// ReverseLookup's discovered ref stick when the original is a bare SHA.
-	transitiveOrigRefs := make(map[int]string)
-	for i := range deps {
-		if !directTracker.IsDirect(i) {
-			transitiveOrigRefs[i] = deps[i].Ref
+	a, b = norm(a), norm(b)
+	if a == b {
+		return false
+	}
+	reachesByDetour := func(from, to string) bool {
+		seen := map[string]bool{from: true}
+		var queue []string
+		for _, c := range children[from] {
+			if c != to && !seen[c] {
+				seen[c] = true
+				queue = append(queue, c)
+			}
 		}
+		for len(queue) > 0 {
+			n := queue[0]
+			queue = queue[1:]
+			for _, c := range children[n] {
+				if c == to {
+					return true
+				}
+				if !seen[c] {
+					seen[c] = true
+					queue = append(queue, c)
+				}
+			}
+		}
+		return false
+	}
+	return reachesByDetour(a, b) || reachesByDetour(b, a)
+}
+
+// reverseLookupRewrites canonicalizes refs via ReverseLookup, preserving
+// narrowed refs, transitive declarations, and existing locked targets.
+// It returns rewrites, indices of unresolvable deps, and any hard error.
+func reverseLookupRewrites(ctx context.Context, opts PlanOptions, wr checks.WorkflowReport, deps []dep.Dependency, directTracker lockfile.DirectTracker, preservedDeps, settled map[int]bool) (map[string]string, []resolve.LookupIssue, error) {
+	originalRefs := make([]string, len(deps))
+	for i := range deps {
+		originalRefs[i] = deps[i].Ref
 	}
 
-	// ReverseLookup: SHA -> containing tag/branch. Rewrites refs to canonical form.
-	normRewrites, lookupIssues, err := opts.Resolver.ReverseLookup(ctx, deps)
+	// Settled deps keep their recorded ref; look up the rest.
+	var lookup []dep.Dependency
+	var index []int
+	for i := range deps {
+		if !settled[i] {
+			lookup = append(lookup, deps[i])
+			index = append(index, i)
+		}
+	}
+	normRewrites, lookupIssues, err := opts.Resolver.ReverseLookup(ctx, lookup)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reverse lookup: %w", err)
 	}
-	// Restore narrowed refs that ReverseLookup may have overwritten.
-	for i, ref := range preservedRefs {
-		deps[i].Ref = ref
+	for j, i := range index {
+		deps[i] = lookup[j]
 	}
-	// Restore transitive deps' declared refs — we don't own the composite's
-	// action.yml so the lockfile key must match what it declares. The
-	// discovered tag/branch is preserved in dep.Tag/dep.Branch and used by
-	// state.Set for the lockfile ref: field.
-	transitiveRewriteKeys := make(map[string]bool)
+	for k := range lookupIssues {
+		lookupIssues[k].Index = index[lookupIssues[k].Index]
+	}
+	// Composite refs must match their action.yml. A direct rewrite must not
+	// reuse a ref locked to a different commit. Keep the discovered metadata.
 	for i := range deps {
-		if directTracker.IsDirect(i) {
-			continue
+		if preservedDeps[i] || !directTracker.IsDirect(i) ||
+			hasConflictingLockTarget(opts, deps[i].NWO, deps[i].Ref, deps[i].SHA) {
+			deps[i].Ref = originalRefs[i]
+			delete(normRewrites, deps[i].Key())
 		}
-		origRef := transitiveOrigRefs[i]
-		deps[i].Ref = origRef
-		transitiveRewriteKeys[deps[i].NWO+"@"+origRef] = true
 	}
-	rewrites := make(map[string]string)
-	for k, v := range normRewrites {
-		if transitiveRewriteKeys[k] {
-			continue
-		}
-		if preservedKeys[k] {
-			continue
-		}
-		rewrites[k] = v
-	}
-	return rewrites, lookupIssues, nil
+	return normRewrites, lookupIssues, nil
 }
 
 // buildPinnedEntries emits an entry for every resolved dep, marking it Verified
 // when the lockfile already records the same SHA and Pinned otherwise. Deps
-// already emitted from inventory (by NWO:SHA) are skipped.
+// already emitted from inventory under the same key and commit are skipped
+// unless a composite read this run uses them: the inventory entry doesn't
+// carry that edge, and narrowing may rename it away from the composite's key.
 func buildPinnedEntries(opts PlanOptions, wr checks.WorkflowReport, deps []dep.Dependency, parentMap dep.ParentMap, directTracker lockfile.DirectTracker, inventorySHA map[string]bool) []Entry {
 	// Load existing lockfile state so re-runs are noops for unchanged deps.
 	existingSHA := make(map[string]string) // NWO@Ref -> SHA
@@ -495,19 +620,36 @@ func buildPinnedEntries(opts PlanOptions, wr checks.WorkflowReport, deps []dep.D
 	}
 
 	directKeys := directTracker.Keys(deps)
+	// A parent with an edge to no dep here (a composite's use under a name
+	// the run resolved to a new one) wasn't read whole: it keeps its
+	// recorded edges.
+	depKeys := make(map[string]bool, len(deps))
+	for _, d := range deps {
+		depKeys[d.Key()] = true
+	}
+	partial := make(map[string]bool)
+	for child, parents := range parentMap {
+		if !depKeys[child] {
+			for _, p := range parents {
+				partial[p] = true
+			}
+		}
+	}
 	var out []Entry
 	for _, dep := range deps {
-		nwoSHA := strings.ToLower(dep.NWO) + ":" + strings.ToLower(dep.SHA)
-		if inventorySHA[nwoSHA] {
-			continue // already emitted as Verified from inventory
-		}
+		// Each key needs its own entry: a ref that moved onto a commit a
+		// sibling ref is locked at must still be written.
 		depKey := dep.Key()
 		parents := parentMap[depKey]
+		if inventorySHA[checks.PruneKey(dep.NWO, dep.Ref, dep.SHA)] && len(parents) == 0 {
+			continue // already emitted as Verified from inventory
+		}
 		res := Pinned
 		if sha, ok := existingSHA[depKey]; ok && sha == dep.SHA {
 			res = Verified
 		}
 		entry := Entry{
+			Hostname:   dep.Hostname,
 			NWO:        dep.NWO,
 			Ref:        dep.Ref,
 			SHA:        dep.SHA,
@@ -517,26 +659,24 @@ func buildPinnedEntries(opts PlanOptions, wr checks.WorkflowReport, deps []dep.D
 			Workflows:  []string{wr.Path},
 			RequiredBy: parents,
 			Direct:     directKeys[depKey],
+			FromLock:   dep.FromLock || partial[depKey],
+		}
+		for _, orig := range dep.OriginalRefs {
+			entry.RenamedFrom = append(entry.RenamedFrom, orig.NWO()+"@"+orig.Ref)
 		}
 		out = append(out, entry)
 	}
 	return out
 }
 
-// informationalEntries records ref-moved and misleading-sha findings as
-// Investigate entries. When the run re-pins moved refs (--relock or
-// --accept-moved), ref-moved is resolved by the re-pin and is not recorded
-// for investigation.
-func informationalEntries(wr checks.WorkflowReport, opts PlanOptions) []Entry {
+// informationalEntries records misleading-sha findings as Investigate
+// entries. A ref-moved floating ref is sticky: its locked commit is still in
+// the ref's history, so the run keeps it with a warning unless --relock or
+// --accept-moved re-pins it.
+func informationalEntries(wr checks.WorkflowReport) []Entry {
 	var out []Entry
 	for _, f := range wr.Findings {
-		switch f.Category {
-		case checks.RefMoved:
-			if repinsMoved(opts) {
-				continue
-			}
-			out = append(out, informationalEntry(f, wr.Path))
-		case checks.MisleadingSHA:
+		if f.Category == checks.MisleadingSHA {
 			out = append(out, informationalEntry(f, wr.Path))
 		}
 	}
@@ -546,11 +686,16 @@ func informationalEntries(wr checks.WorkflowReport, opts PlanOptions) []Entry {
 func informationalEntry(f checks.Finding, path string) Entry {
 	nwo := ""
 	ref := ""
+	hostname := ""
 	if f.ActionRef != nil {
 		nwo = f.ActionRef.Owner + "/" + f.ActionRef.Repo
 		ref = f.ActionRef.Ref
 	}
+	if f.Dependency != nil {
+		hostname = f.Dependency.Hostname
+	}
 	return Entry{
+		Hostname:    hostname,
 		NWO:         nwo,
 		Ref:         ref,
 		ObservedSHA: f.ObservedSHA,
@@ -570,7 +715,7 @@ func partitionByInventory(inventory []checks.InventoryEntry, refs []parserlock.A
 	for _, inv := range inventory {
 		nwo := strings.ToLower(inv.Dep.NWO)
 		byKey[nwo+"@"+inv.Dep.Ref] = true
-		shaSeen[nwo+":"+strings.ToLower(inv.Dep.SHA)] = true
+		shaSeen[checks.PruneKey(inv.Dep.NWO, inv.Dep.Ref, inv.Dep.SHA)] = true
 	}
 	for _, ref := range refs {
 		key := strings.ToLower(ref.Owner+"/"+ref.Repo) + "@" + ref.Ref
@@ -581,33 +726,23 @@ func partitionByInventory(inventory []checks.InventoryEntry, refs []parserlock.A
 	return unrecorded, shaSeen
 }
 
-// pruneStaleInventory drops inventory entries matching a stale finding (a pin
-// the workflow no longer references), so a fix-mode re-pin converges.
-// acceptMoved additionally prunes ref-moved and unreachable-pin deps; relock
-// prunes ref-moved deps only, so a benign branch/version advance can be
-// re-pinned without accepting a possibly-tampered unreachable pin.
+// pruneStaleInventory drops inventory entries matching a pruning finding
+// (see checks.PrunesDependency), so a fix-mode re-pin converges.
 func pruneStaleInventory(inventory []checks.InventoryEntry, findings []checks.Finding, acceptMoved, relock bool) []checks.InventoryEntry {
 	stale := make(map[string]bool)
 	for _, f := range findings {
-		switch {
-		case f.Dependency == nil:
-			continue
-		case f.Category == checks.Stale,
-			f.Category == checks.UnreachablePin && acceptMoved,
-			f.Category == checks.RefMoved && (acceptMoved || relock):
-		default:
+		if !checks.PrunesDependency(f, acceptMoved, relock) {
 			continue
 		}
 		d := f.Dependency
-		stale[strings.ToLower(d.NWO+"@"+d.Ref+":"+d.SHA)] = true
+		stale[checks.PruneKey(d.NWO, d.Ref, d.SHA)] = true
 	}
 	if len(stale) == 0 {
 		return inventory
 	}
 	out := make([]checks.InventoryEntry, 0, len(inventory))
 	for _, inv := range inventory {
-		key := strings.ToLower(inv.Dep.NWO + "@" + inv.Dep.Ref + ":" + inv.Dep.SHA)
-		if stale[key] {
+		if stale[checks.PruneKey(inv.Dep.NWO, inv.Dep.Ref, inv.Dep.SHA)] {
 			continue
 		}
 		out = append(out, inv)
@@ -620,6 +755,12 @@ func repinsMoved(opts PlanOptions) bool {
 	return opts.Relock || opts.AcceptMoved
 }
 
+// relockKeepsUnreachable reports whether a --relock leaves wr as recorded
+// because it carries an unreachable pin.
+func relockKeepsUnreachable(opts PlanOptions, wr checks.WorkflowReport) bool {
+	return opts.Relock && !opts.AcceptMoved && wr.CountByCategory(checks.UnreachablePin) > 0
+}
+
 // verifiedEntries builds Verified plan entries for every inventory item.
 func verifiedEntries(inventory []checks.InventoryEntry, path string) []Entry {
 	out := make([]Entry, len(inventory))
@@ -628,12 +769,14 @@ func verifiedEntries(inventory []checks.InventoryEntry, path string) []Entry {
 			NWO:        inv.Dep.NWO,
 			Ref:        inv.Dep.Ref,
 			SHA:        inv.Dep.SHA,
+			Hostname:   inv.Dep.Hostname,
 			Resolution: Verified,
 			OnBranch:   inv.Dep.Branch,
 			Tag:        inv.Dep.Tag,
 			Workflows:  []string{path},
 			Direct:     inv.Direct,
 			RequiredBy: inv.Parents,
+			FromLock:   true,
 		}
 	}
 	return out
@@ -657,14 +800,16 @@ func narrowVerifiedEntries(ctx context.Context, entries []Entry, opts PlanOption
 			continue
 		}
 		if parserlock.IsFullSha(e.Ref) {
-			newRef := e.Tag
-			if newRef == "" {
-				newRef = e.OnBranch
-			}
-			if newRef == "" {
+			// Rewriting `uses:` names the commit by its recorded ref, which is
+			// lock data, not proof (#174): the ref must resolve, as the
+			// backend resolves it (tag first), to exactly this commit now.
+			// A moved tag or a containing branch would name another commit.
+			newRef := cmp.Or(e.Tag, e.OnBranch)
+			if newRef == "" || opts.Resolver == nil || hasConflictingLockTarget(opts, e.NWO, newRef, e.SHA) {
 				continue
 			}
-			if parserlock.IsFullSha(newRef) || hasConflictingLockTarget(opts.Store, e.NWO, newRef, e.SHA) {
+			owner, repo := splitNWO(e.NWO)
+			if ok, err := opts.Resolver.RefNamesCommit(ctx, owner, repo, newRef, e.SHA); err != nil || !ok {
 				continue
 			}
 			oldRef := e.Ref
@@ -681,22 +826,19 @@ func narrowVerifiedEntries(ctx context.Context, entries []Entry, opts PlanOption
 		if owner == "" {
 			continue
 		}
-		// Respect a prior imprecise precision choice, mirroring the
-		// slow-path guard in narrowDirectDeps: a verified v4 entry the
-		// user kept as v4 must not be narrowed on a no-op re-pin.
-		if opts.prevImpreciseNWO[strings.ToLower(e.NWO)] {
-			continue
-		}
 		// Only narrow refs that are already version-shaped but imprecise
-		// (e.g. v4, v4.2). Non-version refs like `main`, `canary`, or
-		// `releases/v4` are intentional choices — narrowing them could pick
-		// up unrelated semver tags from the repo (e.g. framework releases
-		// in a monorepo like vercel/next.js).
-		sv, ok := parserlock.ParseSemVer(e.Ref)
+		// (e.g. v4, v4.2, actions/verify/v0). Non-version refs like `main`
+		// or `canary` are intentional choices. BestPatchTagForSHA stays in
+		// the ref's tag-prefix family, so it never picks up unrelated semver
+		// tags (e.g. framework releases in a monorepo like vercel/next.js).
+		sv, ok := tag.ParseVersion(e.Ref)
 		if !ok {
 			continue
 		}
-		if sv.IsFull() {
+		// Respect a prior imprecise precision choice, mirroring the
+		// slow-path guard in narrowDirectDeps: a verified v4 entry the
+		// user kept as v4 must not be narrowed on a no-op re-pin.
+		if sv.IsFull() || opts.prevImpreciseFamily[familyKey(e.NWO, sv)] {
 			continue
 		}
 		patchTag, err := opts.Tagger.BestPatchTagForSHA(ctx, owner, repo, e.SHA, e.Ref)
@@ -716,11 +858,58 @@ func narrowVerifiedEntries(ctx context.Context, entries []Entry, opts PlanOption
 	return rewrites
 }
 
-func hasConflictingLockTarget(store *lockfile.State, nwo, ref, sha string) bool {
-	if store == nil {
+func retainedLockTargets(report *checks.Report, opts PlanOptions) map[string]bool {
+	if opts.Store == nil {
+		return nil
+	}
+	staleByWorkflow := staleRoots(report, opts)
+
+	// A stale direct pin can still be required by another workflow or by a
+	// surviving composite. Only ignore targets absent from every closure.
+	retained := make(map[string]bool)
+	for _, wfKey := range opts.Store.WorkflowKeys() {
+		live := func(p parserlock.Pin, _ parserlock.Action) bool {
+			return !staleByWorkflow[wfKey][p.String()]
+		}
+		for _, locked := range opts.Store.Closure(wfKey, live) {
+			retained[locked.Pin.String()] = true
+		}
+	}
+	return retained
+}
+
+// staleRoots returns, per workflow key, the pin keys of the lock roots this
+// run prunes (stale findings, see lockfile.UsedRoot), for workflows planning
+// may write.
+func staleRoots(report *checks.Report, opts PlanOptions) map[string]map[string]bool {
+	staleByWorkflow := make(map[string]map[string]bool)
+	for _, wr := range report.Workflows {
+		if wr.SkipCommit || wr.BlockingResolverError || wr.CountByCategory(checks.InvalidSelfRepositoryRef) > 0 {
+			continue
+		}
+		if relockKeepsUnreachable(opts, wr) {
+			continue
+		}
+		stale := make(map[string]bool)
+		for _, f := range wr.Findings {
+			if f.Category == checks.Stale && f.Dependency != nil {
+				stale[strings.ToLower(f.Dependency.NWO)+"@"+f.Dependency.Ref] = true
+			}
+		}
+		staleByWorkflow[workflowfile.KeyFromPath(wr.Path)] = stale
+	}
+	return staleByWorkflow
+}
+
+func hasConflictingLockTarget(opts PlanOptions, nwo, ref, sha string) bool {
+	if opts.Store == nil {
 		return false
 	}
-	action, ok := store.File().Dependencies[nwo+"@"+ref]
+	key := strings.ToLower(nwo) + "@" + ref
+	if opts.retainedLockTargets != nil && !opts.retainedLockTargets[key] {
+		return false
+	}
+	action, ok := opts.Store.File().Dependencies[key]
 	if !ok {
 		return false
 	}
@@ -745,9 +934,9 @@ func splitNWO(nwo string) (string, string) {
 	return parts[0], parts[1]
 }
 
-// impreciseDirectNWOs returns lowercased NWOs recorded with a non-full-semver
-// ref as a direct pin of some workflow.
-func impreciseDirectNWOs(store *lockfile.State) map[string]bool {
+// impreciseDirectFamilies returns the familyKeys recorded with a
+// non-full-semver ref as a direct pin of some workflow.
+func impreciseDirectFamilies(store *lockfile.State) map[string]bool {
 	out := make(map[string]bool)
 	for _, wfKey := range store.WorkflowKeys() {
 		deps, err := store.Get(wfKey)
@@ -755,10 +944,16 @@ func impreciseDirectNWOs(store *lockfile.State) map[string]bool {
 			continue
 		}
 		for _, d := range deps {
-			if sv, ok := parserlock.ParseSemVer(d.Ref); ok && !sv.IsFull() {
-				out[strings.ToLower(d.NWO)] = true
+			if sv, ok := tag.ParseVersion(d.Ref); ok && !sv.IsFull() {
+				out[familyKey(d.NWO, sv)] = true
 			}
 		}
 	}
 	return out
+}
+
+// familyKey scopes a ref's precision choice to its repository and tag family,
+// so a sticky "verify/v0" doesn't stop "build/v0" in the same repo narrowing.
+func familyKey(nwo string, sv parserlock.SemVer) string {
+	return strings.ToLower(nwo) + "@" + tag.Family(sv)
 }

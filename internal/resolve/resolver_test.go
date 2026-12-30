@@ -2,6 +2,7 @@ package resolve
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/github/gh-actions-lock/internal/ghapi"
 	"github.com/github/gh-actions-lock/internal/ghapi/httpmock"
 	"github.com/github/gh-actions-lock/internal/pinpool"
+	"github.com/github/gh-actions-lock/internal/workflowfile"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -90,6 +92,51 @@ func TestResolveAllRecursiveWithCacheAndCompositeExpansion(t *testing.T) {
 	if !ok || len(parents) != 1 || parents[0] != "owner/composite@v1" {
 		t.Fatalf("expected parentMap to map actions/setup-go@v6 → [owner/composite@v1], got %v", pm)
 	}
+}
+
+func TestResolveAllRecursiveCompositeCalledFromParallelStep(t *testing.T) {
+	wf, err := workflowfile.Parse("wf.yml", []byte(`on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - parallel:
+          - uses: owner/composite@v1
+          - uses: actions/setup-node@v6
+`))
+	require.NoError(t, err)
+
+	r := seedCache(&Resolver{MaxRecursionDepth: DefaultMaxRecursionDepth}, map[ghapi.ActionRef]resolvedEntry{
+		ghapi.ForActionRef("actions", "checkout", "", "v6"): {
+			dep:       dep.Dependency{NWO: "actions/checkout", Ref: "v6", SHA: strings.Repeat("a", 40)},
+			actionYML: "name: Checkout\nruns:\n  using: node20\n",
+		},
+		ghapi.ForActionRef("actions", "setup-node", "", "v6"): {
+			dep:       dep.Dependency{NWO: "actions/setup-node", Ref: "v6", SHA: strings.Repeat("b", 40)},
+			actionYML: "name: Node\nruns:\n  using: node20\n",
+		},
+		ghapi.ForActionRef("owner", "composite", "", "v1"): {
+			dep:       dep.Dependency{NWO: "owner/composite", Ref: "v1", SHA: strings.Repeat("c", 40)},
+			actionYML: "name: Composite\nruns:\n  using: composite\n  steps:\n    - uses: actions/setup-go@v6\n",
+		},
+		ghapi.ForActionRef("actions", "setup-go", "", "v6"): {
+			dep:       dep.Dependency{NWO: "actions/setup-go", Ref: "v6", SHA: strings.Repeat("d", 40)},
+			actionYML: "name: Go\nruns:\n  using: node20\n",
+		},
+	})
+
+	deps, parentMap, err := r.ResolveAllRecursive(context.Background(), wf.ExtractActionRefs().Refs)
+	require.NoError(t, err)
+
+	var keys []string
+	for _, d := range deps {
+		keys = append(keys, d.Key())
+	}
+	assert.ElementsMatch(t, []string{
+		"actions/checkout@v6", "actions/setup-node@v6", "owner/composite@v1", "actions/setup-go@v6",
+	}, keys)
+	assert.Equal(t, []string{"owner/composite@v1"}, parentMap["actions/setup-go@v6"])
 }
 
 func TestResolveAllRecursiveMultipleParents(t *testing.T) {
@@ -678,7 +725,7 @@ func TestResolveAllRecursiveTerminatesOnCycle(t *testing.T) {
 	}
 }
 
-func TestResolveAllRecursiveCompositeLocalPathError(t *testing.T) {
+func TestResolveAllRecursiveSkipsCompositeLocalPath(t *testing.T) {
 	r := seedCache(&Resolver{
 		MaxRecursionDepth: DefaultMaxRecursionDepth,
 	}, map[ghapi.ActionRef]resolvedEntry{
@@ -695,26 +742,18 @@ func TestResolveAllRecursiveCompositeLocalPathError(t *testing.T) {
 	deps, _, err := r.ResolveAllRecursive(context.Background(), []parserlock.ActionRef{
 		{Owner: "owner", Repo: "composite", Ref: "v1"},
 	})
-	if err == nil {
-		t.Fatal("expected CompositeLocalPathError, got nil")
-	}
-	if !IsCompositeLocalPath(err) {
-		t.Fatalf("expected CompositeLocalPathError, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "./helper") {
-		t.Errorf("error should mention the local path, got: %v", err)
-	}
-	// Partial results should still be returned (checkout resolved).
-	if len(deps) < 2 {
-		t.Errorf("expected partial results with at least 2 deps, got %d", len(deps))
-	}
+	local, rest := SplitLocalPaths(err)
+	require.NoError(t, rest)
+	require.Len(t, local, 1)
+	assert.Equal(t, "owner/composite@v1", local[0].Parent)
+	assert.Equal(t, "./helper", local[0].LocalPath)
+	// The local path is skipped, not followed; its siblings still resolve.
+	assert.Len(t, deps, 2)
 }
 
-func TestResolveAllRecursiveCompositeLocalPathErrorDeep(t *testing.T) {
+func TestResolveAllRecursiveSkipsDeepCompositeLocalPath(t *testing.T) {
 	// A `$/` self repository chain three levels deep whose leaf uses a `./`
-	// local path. Every hop before the leaf is a valid same-tarball self
-	// reference, so the block must surface transitively rather than at the
-	// entry action. Mirrors the deep-blocked fixture in actions-test-fixtures.
+	// local path: the warning surfaces transitively, not at the entry action.
 	const appSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	step := func(uses string) string { return "    - uses: " + uses + "\n" }
 
@@ -738,15 +777,28 @@ func TestResolveAllRecursiveCompositeLocalPathErrorDeep(t *testing.T) {
 	_, _, err := r.ResolveAllRecursive(context.Background(), []parserlock.ActionRef{
 		{Owner: "owner", Repo: "app", Path: "l0", Ref: "main"},
 	})
-	if err == nil {
-		t.Fatal("expected CompositeLocalPathError, got nil")
-	}
-	if !IsCompositeLocalPath(err) {
-		t.Fatalf("expected CompositeLocalPathError, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "./leaf-helper") {
-		t.Errorf("error should mention the transitive local path, got: %v", err)
-	}
+	local, rest := SplitLocalPaths(err)
+	require.NoError(t, rest)
+	require.Len(t, local, 1)
+	assert.Equal(t, "./leaf-helper", local[0].LocalPath)
+}
+
+func TestSplitLocalPaths(t *testing.T) {
+	other := errors.New("boom")
+	l1 := &CompositeLocalPathError{Parent: "o/a@v1", LocalPath: "./x"}
+	l2 := &CompositeLocalPathError{Parent: "o/b@v1", LocalPath: "./y"}
+
+	t.Run("nil stays nil", func(t *testing.T) {
+		local, rest := SplitLocalPaths(nil)
+		assert.Empty(t, local)
+		assert.NoError(t, rest)
+	})
+	t.Run("nested joins yield every local path and keep the rest", func(t *testing.T) {
+		local, rest := SplitLocalPaths(errors.Join(errors.Join(l1, other), l2))
+		assert.Equal(t, []*CompositeLocalPathError{l1, l2}, local)
+		assert.ErrorIs(t, rest, other)
+		assert.NotContains(t, rest.Error(), "./x")
+	})
 }
 
 func TestNewAndLatestRef(t *testing.T) {
@@ -994,6 +1046,8 @@ func TestDiscoverContaining_BranchBeyondPageCap_NotImpostor(t *testing.T) {
 	sha := "aafc3630d7b9aafc3630d7b9aafc3630d7b9aafc"
 
 	reg := &httpmock.Registry{}
+
+	httpmock.NoTagsNamed(reg, "vercel", "next.js")
 	reg.Register(
 		httpmock.REST("GET", `repos/vercel/next.js/git/ref/heads/canary`),
 		httpmock.JSONResponse(gitRefHeadResponse("canary", sha)),

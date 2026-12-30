@@ -17,17 +17,20 @@ import (
 //
 // Returned findings have their primitive fields populated, plus
 // ActionRef (for direct uses) and Dependency (for ref-tied entries).
-// DocURL and ParentNWO are attached by the caller (diagnoseOneParsed)
-// because they need lookup tables runChecks doesn't carry.
+// ParentNWO is attached by the caller (diagnoseOneParsed)
+// because it needs lookup tables runChecks doesn't carry.
 func RunChecks(ctx context.Context, pw ParsedWorkflow, lf parserlock.File, r CheckResolver) []Finding {
-	wfEntry, _ := lf.LookupWorkflow(workflowfile.KeyFromPath(pw.Path))
+	wfEntry, tracked := lf.LookupWorkflow(workflowfile.KeyFromPath(pw.Path))
 	depPins, depIndex := parseWorkflowDeps(wfEntry, lf.Dependencies)
 
 	var out []Finding
+	out = append(out, checkUntracked(pw, tracked)...)
 	out = append(out, checkNotPinned(pw, depPins, depIndex)...)
+	out = append(out, checkSHARecordedRef(pw, wfEntry, lf.Dependencies)...)
 	out = append(out, checkShaAsRef(pw, depIndex)...)
 	out = append(out, checkRefChanged(pw, depPins)...)
 	out = append(out, checkStale(pw, depPins)...)
+	out = append(out, checkLockGraph(pw, lf)...)
 
 	if r != nil {
 		out = append(out, checkMisleadingSha(ctx, pw, r)...)

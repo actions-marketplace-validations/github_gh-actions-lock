@@ -8,15 +8,19 @@ on:
 
 jobs:
   go-test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5.0.1
-      - uses: actions/setup-go@v6.4.0
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
+        shell: bash
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -26,23 +30,37 @@ jobs:
           fi
       - run: go vet ./...
       - run: make test
+        if: runner.os != 'Windows'
+      - run: go test -count=1 ./...
+        if: runner.os == 'Windows'
+      - run: node --test verify/lib.test.mjs script/verify-action-release.test.mjs
+        if: runner.os == 'Windows'
 
   integration-stub:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5.0.1
-      - uses: actions/setup-go@v6.4.0
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
       - name: Install Ruby
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ruby
           ruby --version
+      - name: Check preinstalled Ruby
+        if: runner.os != 'Linux'
+        run: ruby --version
+      - run: gem install webrick
       - run: make build
-      - run: make test-stub
+      # Use the same Ruby that installed WEBrick, not the Makefile's Homebrew preference.
+      - run: make test-stub RUBY=ruby
 
   integration-live:
     runs-on: ubuntu-latest
@@ -53,8 +71,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v5.0.1
-      - uses: actions/setup-go@v6.4.0
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
       - name: Install Ruby

@@ -3,21 +3,26 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/cmd/gh-actions-lock/format"
+	"github.com/github/gh-actions-lock/internal/dep"
 	"github.com/github/gh-actions-lock/internal/pin"
 	"github.com/github/gh-actions-lock/internal/pipeline/checks"
 	"github.com/github/gh-actions-lock/internal/resolve"
+	"github.com/github/gh-actions-lock/internal/tag"
 	"github.com/github/gh-actions-lock/internal/ui"
 )
 
 // reportHasUnfixableErrors returns true when the report contains error-
 // severity findings that the autofix cannot resolve. Pinning resolves
 // not-pinned findings, so those are expected in the pre-fix report and
-// don't count. LocalAction and UnreachablePin errors are unfixable --
-// the workflow or lockfile must be investigated.
+// don't count. UnreachablePin errors are unfixable -- the workflow or
+// lockfile must be investigated. ReachabilityUnknown and AncestryUnknown are
+// errors when GitHub didn't answer: only a later run can verify the pin.
 func reportHasUnfixableErrors(report *checks.Report, acceptMoved bool) bool {
 	for _, wr := range report.Workflows {
 		for _, f := range wr.Findings {
@@ -25,7 +30,7 @@ func reportHasUnfixableErrors(report *checks.Report, acceptMoved bool) bool {
 				continue
 			}
 			switch f.Category {
-			case checks.LocalAction, checks.InvalidSelfRepositoryRef:
+			case checks.LocalAction, checks.InvalidSelfRepositoryRef, checks.MissingRef, checks.InvalidWorkflow, checks.RepoRenamed, checks.RepoReplaced, checks.RepoUnavailable, checks.ReachabilityUnknown, checks.AncestryUnknown:
 				return true
 			case checks.NotPinned:
 				if !f.IsRemediableNotPinned() {
@@ -41,9 +46,37 @@ func reportHasUnfixableErrors(report *checks.Report, acceptMoved bool) bool {
 	return false
 }
 
+// runHasBlockingErrors reports whether the run found anything it cannot fix
+// itself. Such a run must write nothing, so a partial fix never lands.
+func runHasBlockingErrors(report *checks.Report, record *pin.Record, acceptMoved bool) bool {
+	if reportHasUnfixableErrors(report, acceptMoved) || len(record.Investigated()) > 0 {
+		return true
+	}
+	for _, wr := range report.Workflows {
+		if wr.SkipCommit || wr.BlockingResolverError {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutPendingPins drops not-pinned findings a plain run would have
+// pinned, so a blocked run lists only the errors that stopped it.
+func withoutPendingPins(report *checks.Report) *checks.Report {
+	out := *report
+	out.Workflows = make([]checks.WorkflowReport, len(report.Workflows))
+	for i, wr := range report.Workflows {
+		wr.Findings = slices.DeleteFunc(slices.Clone(wr.Findings), func(f checks.Finding) bool {
+			return f.IsRemediableNotPinned()
+		})
+		out.Workflows[i] = wr
+	}
+	return &out
+}
+
 // reportHasNonInvestigatedUnfixableErrors is like reportHasUnfixableErrors
 // but only matches categories that renderInvestigationAlerts does NOT
-// handle (LocalAction). Use this to gate the PresentResults call so
+// handle. Use this to gate the PresentResults call so
 // unreachable-pin findings don't trigger a redundant (and stale) error
 // summary.
 func reportHasNonInvestigatedUnfixableErrors(report *checks.Report) bool {
@@ -54,6 +87,13 @@ func reportHasNonInvestigatedUnfixableErrors(report *checks.Report) bool {
 			}
 			if f.Category == checks.LocalAction ||
 				f.Category == checks.InvalidSelfRepositoryRef ||
+				f.Category == checks.MissingRef ||
+				f.Category == checks.InvalidWorkflow ||
+				f.Category == checks.RepoRenamed ||
+				f.Category == checks.RepoReplaced ||
+				f.Category == checks.RepoUnavailable ||
+				f.Category == checks.ReachabilityUnknown ||
+				f.Category == checks.AncestryUnknown ||
 				f.Category == checks.NotPinned && !f.IsRemediableNotPinned() {
 				return true
 			}
@@ -65,15 +105,35 @@ func reportHasNonInvestigatedUnfixableErrors(report *checks.Report) bool {
 // renderPinSummary prints the terminal summary after pin.Plan + pin.Commit.
 // It groups pinned entries by NWO@Ref, shows investigation alerts, unresolved
 // warnings, and the all-valid message when nothing changed.
-func renderPinSummary(ctx context.Context, console *ui.UI, record *pin.Record, report *checks.Report, r *resolve.Resolver, skippedRescan int, hasInconclusive bool, refusedLabels []string, noNarrow bool, acceptMoved bool, originalVersion string, prunedWorkflows []string) error {
+func renderPinSummary(ctx context.Context, console *ui.UI, record *pin.Record, report *checks.Report, r *resolve.Resolver, refusedLabels []string, noNarrow bool, acceptMoved bool, originalVersion string, prunedWorkflows []string) error {
 	pinned := record.Pinned()
 	investigated := record.Investigated()
 	narrowed := record.Narrowed()
+
+	// Housekeeping goes before the summary it would otherwise trail.
+	if len(report.Workflows) > 0 {
+		if n := len(prunedWorkflows); n > 0 {
+			console.TermDetail("Pruned %d deleted %s from the lockfile", n, ui.Pluralize(n, "workflow", "workflows"))
+		}
+		// The on-disk schema differs from the binary's (e.g. v0.0.1 → v0.0.2).
+		if originalVersion != "" && originalVersion != parserlock.Version {
+			console.TermDetail("Upgraded lockfile schema %s → %s", originalVersion, parserlock.Version)
+		}
+	}
+
+	for _, wp := range record.Workflows {
+		for _, oldUse := range slices.Sorted(maps.Keys(wp.RequiredRewrites)) {
+			console.TermSuccess("Rewrote %s → %s in %s (repository renamed or transferred)", oldUse, wp.RequiredRewrites[oldUse], wp.Path)
+		}
+	}
 
 	if len(pinned) > 0 {
 		console.TermBlank()
 		renderPinnedEntries(console, pinned)
 	}
+
+	// A re-recorded entry keeps its key and commit, so it may be Verified.
+	renderReRecorded(console, append(slices.Clone(pinned), record.Verified()...), record.EntryRepairs)
 
 	if len(narrowed) > 0 && len(pinned) == 0 {
 		console.TermBlank()
@@ -81,9 +141,16 @@ func renderPinSummary(ctx context.Context, console *ui.UI, record *pin.Record, r
 	if len(narrowed) > 0 {
 		renderNarrowedEntries(console, narrowed)
 	}
+	if acceptMoved {
+		// A ref-only repair keeps the key and commit, so it is Verified.
+		renderAcceptedOverrides(console, report, append(slices.Clone(pinned), record.Verified()...))
+	}
 
 	renderFullScanWarnings(console, pinned)
 	renderCooldownFindings(console, report)
+	ownSHAWarnings := renderOwnSHAWarnings(console, report)
+	presentErrors := reportHasNonInvestigatedUnfixableErrors(report) ||
+		len(investigated) == 0 && reportHasUnfixableErrors(report, acceptMoved)
 	if !noNarrow {
 		renderVersionRefNudge(ctx, console, record, r)
 	}
@@ -103,33 +170,12 @@ func renderPinSummary(ctx context.Context, console *ui.UI, record *pin.Record, r
 		return nil
 	}
 
-	if n := len(prunedWorkflows); n > 0 {
-		console.TermDetail("Pruned %d deleted %s from the lockfile", n, ui.Pluralize(n, "workflow", "workflows"))
-	}
-
-	// Surface lockfile schema upgrade when the on-disk version differs from
-	// the current binary's version (e.g. v0.0.1 → v0.0.2).
-	if originalVersion != "" && originalVersion != parserlock.Version {
-		console.TermDetail("Upgraded lockfile schema %s → %s", originalVersion, parserlock.Version)
-	}
-
 	onboardingRefused := len(refusedLabels)
 	allClean := len(pinned) == 0 && len(investigated) == 0 && len(unresolvedEntries) == 0
 	hasUnfixable := reportHasUnfixableErrors(report, acceptMoved)
-	if allClean && !hasUnfixable && onboardingRefused == 0 && !hasInconclusive {
+	if allClean && !hasUnfixable && onboardingRefused == 0 && !ownSHAWarnings {
 		console.TermBlank()
 		console.TermSuccess("All %d %s valid", total, ui.Pluralize(total, "workflow", "workflows"))
-		if noNarrow && skippedRescan > 0 {
-			// Mutable refs (v4, main) were trusted without a live check.
-			// With narrowing on, the version-ref nudge above already tells
-			// the user to pin precisely — which also buys live
-			// re-verification — so we don't add a competing --rescan line.
-			// Under --no-narrow that nudge is suppressed, so this is the
-			// only place the trust gap and its escape hatch surface.
-			console.TermDetail("%d mutable %s trusted without a live check — branch or partial-version pins (e.g. v4, main) that can move; run `gh actions-lock --rescan` to re-verify %s.",
-				skippedRescan, ui.Pluralize(skippedRescan, "ref", "refs"),
-				ui.Pluralize(skippedRescan, "it", "them"))
-		}
 		return nil
 	}
 
@@ -152,16 +198,35 @@ func renderPinSummary(ctx context.Context, console *ui.UI, record *pin.Record, r
 	//
 	// Exclude findings already handled elsewhere and pre-fix not-pinned
 	// findings that may have been committed for other workflows.
-	if reportHasNonInvestigatedUnfixableErrors(report) {
+	if presentErrors {
+		excluded := []checks.Category{checks.NotPinned}
+		if len(investigated) > 0 {
+			excluded = append(excluded, checks.UnreachablePin)
+		}
 		console.SetLog(nil)
-		format.PresentResults(console, report, false, false,
-			checks.UnreachablePin, checks.NotPinned)
+		format.PresentResults(console, report, false, false, excluded...)
 	}
 
 	if len(investigated) > 0 || len(unresolvedEntries) > 0 || hasUnfixable {
 		return errSilent
 	}
 	return nil
+}
+
+// renderOwnSHAWarnings shows each entry the run left recording its own SHA
+// as its ref (see appendUnselectedOwnSHAWarnings) and reports whether there
+// was one, since the run then can't call every workflow valid.
+func renderOwnSHAWarnings(console *ui.UI, report *checks.Report) bool {
+	found := false
+	for _, f := range report.RepoFindings {
+		if f.Category != checks.NotPinned || f.Severity != checks.SeverityWarning {
+			continue
+		}
+		found = true
+		console.TermWarn("%s", f.Detail)
+		console.TermDetail("  %s", f.Remediation)
+	}
+	return found
 }
 
 // renderCooldownFindings surfaces the fresh-tag nudge on the terminal in fix
@@ -183,6 +248,67 @@ func renderNarrowedEntries(console *ui.UI, narrowed []pin.Entry) {
 	for _, e := range narrowed {
 		console.TermDetail(" %s@%s → %s", e.NWO, e.AutoFixedRef, e.Ref)
 	}
+}
+
+// renderAcceptedOverrides names each untrusted pin --accept-moved replaced,
+// so an override never reads like a routine pin.
+func renderAcceptedOverrides(console *ui.UI, report *checks.Report, pinned []pin.Entry) {
+	seen := map[string]bool{}
+	for _, wr := range report.Workflows {
+		for _, f := range wr.Findings {
+			d := f.Dependency
+			if f.Category != checks.UnreachablePin && f.Category != checks.RefMoved || d == nil || seen[d.Key()] {
+				continue
+			}
+			for _, e := range pinned {
+				if strings.EqualFold(e.NWO, d.NWO) && e.Ref == d.Ref && !strings.EqualFold(e.SHA, d.SHA) {
+					seen[d.Key()] = true
+					console.TermWarn("Re-pinned %s@%s: %s → %s (accepted)", e.NWO, e.Ref, parserlock.ShortSHA(d.SHA), parserlock.ShortSHA(e.SHA))
+					break
+				}
+				// Same commit, new recorded ref: a full-SHA pin whose
+				// recorded tag or branch stopped vouching for it. Only the
+				// entry for the finding's own key, kept or rewritten from it,
+				// is that pin; another pin of the commit is not.
+				if f.RecordedRef != "" && strings.EqualFold(e.NWO, d.NWO) && strings.EqualFold(e.SHA, d.SHA) &&
+					(e.Ref == d.Ref || e.AutoFixedRef == d.Ref) {
+					if ref := recordedEntryRef(e); ref != "" && ref != f.RecordedRef {
+						seen[d.Key()] = true
+						console.TermWarn("%s: recorded ref %s no longer contains %s; re-recorded as %s (--accept-moved)", e.NWO, f.RecordedRef, parserlock.ShortSHA(e.SHA), ref)
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+// renderReRecorded names each pin whose entry recorded its commit SHA as
+// its ref, now re-recorded with a tag or branch.
+func renderReRecorded(console *ui.UI, entries []pin.Entry, repairs []pin.EntryRepair) {
+	seen := map[string]bool{}
+	for _, e := range entries {
+		key := e.NWO + "@" + e.Ref
+		if !e.ReRecorded || seen[key] {
+			continue
+		}
+		seen[key] = true
+		console.TermWarn("%s: recorded ref was the commit SHA; re-recorded as %s", key, recordedEntryRef(e))
+	}
+	for _, r := range repairs {
+		console.TermWarn("%s: recorded ref was the commit SHA; re-recorded as %s", r.Key, r.Ref)
+	}
+}
+
+// recordedEntryRef is the ref the lockfile records for e: see State.Set.
+func recordedEntryRef(e pin.Entry) string {
+	if !parserlock.IsFullSha(e.Ref) {
+		return e.Ref
+	}
+	if e.Tag != "" {
+		return e.Tag
+	}
+	return e.OnBranch
 }
 
 // renderPinnedEntries prints the "Pinned N actions across M workflows" block,
@@ -380,7 +506,7 @@ func renderInvestigationAlerts(console *ui.UI, investigated []pin.Entry, r *reso
 		ui.Pluralize(len(groups), "requires", "require"))
 	for _, g := range groups {
 		dep := g.NWO + "@" + g.Ref
-		console.TermDetail("  %s", console.TermLink(console.TermYellow(dep), format.DepReleaseURL(dep, r.IsKnownTagObject)))
+		console.TermDetail("  %s", console.TermLink(console.TermYellow(dep), format.DepReleaseURL(g.Hostname, dep, r.IsKnownTagObject)))
 		for _, wf := range g.workflows {
 			console.TermDetail("    └─ %s", console.TermDim(wf))
 		}
@@ -600,7 +726,7 @@ func renderVersionRefNudge(ctx context.Context, console *ui.UI, record *pin.Reco
 
 	seen := map[string]*nudgeEntry{}
 	// Cache per-repo so we don't call ListTags twice for the same repo.
-	repoLatest := map[string]string{} // NWO → latest full semver (or "" if none)
+	repoLatest := map[string]string{} // NWO + tag family → latest full semver (or "" if none)
 
 	for _, e := range record.Entries {
 		if e.Resolution != pin.Pinned && e.Resolution != pin.Verified {
@@ -609,7 +735,7 @@ func renderVersionRefNudge(ctx context.Context, console *ui.UI, record *pin.Reco
 		if !e.Direct {
 			continue
 		}
-		sv, ok := parserlock.ParseSemVer(e.Ref)
+		sv, ok := tag.ParseVersion(e.Ref)
 		if ok && sv.IsFull() {
 			continue
 		}
@@ -627,17 +753,18 @@ func renderVersionRefNudge(ctx context.Context, console *ui.UI, record *pin.Reco
 			continue
 		}
 
-		latest, cached := repoLatest[e.NWO]
+		family := tag.Family(sv)
+		latest, cached := repoLatest[e.NWO+"@"+family]
 		if !cached {
-			latest = latestFullSemverTag(ctx, r, e.NWO)
-			repoLatest[e.NWO] = latest
+			latest = latestFullSemverTag(ctx, r, e.NWO, family)
+			repoLatest[e.NWO+"@"+family] = latest
 		}
 		if latest == "" {
 			continue // no semver releases — nothing to suggest
 		}
 		// Don't suggest a downgrade: if the user is on v3.4, only nudge
 		// if the latest full semver is v3.4.x or higher.
-		if latestSV, latestOK := parserlock.ParseSemVer(latest); latestOK {
+		if latestSV, latestOK := tag.ParseVersion(latest); latestOK {
 			if !latestSV.Greater(sv) {
 				continue
 			}
@@ -666,10 +793,10 @@ func renderVersionRefNudge(ctx context.Context, console *ui.UI, record *pin.Reco
 	console.TermDetail("  Update the uses: line in your workflow to the full version to lock precisely.")
 }
 
-// latestFullSemverTag returns the highest full semver tag (vX.Y.Z) for
-// the given NWO, or "" if the repo has no semver releases or the lookup
-// fails.
-func latestFullSemverTag(ctx context.Context, r *resolve.Resolver, nwo string) string {
+// latestFullSemverTag returns the highest full semver tag (vX.Y.Z) in the
+// given tag-prefix family (see tag.Family) for nwo, or "" if there is none
+// or the lookup fails.
+func latestFullSemverTag(ctx context.Context, r *resolve.Resolver, nwo, family string) string {
 	if r == nil {
 		return ""
 	}
@@ -677,7 +804,13 @@ func latestFullSemverTag(ctx context.Context, r *resolve.Resolver, nwo string) s
 	if owner == "" {
 		return ""
 	}
-	tags, err := r.ListTagsForRepo(ctx, owner, repo)
+	list := r.ListTagsForRepo
+	if family != "" {
+		// A multi-action repository's family can sort past the first page
+		// of tags, so read every page.
+		list = r.ListAllTagsForRepo
+	}
+	tags, err := list(ctx, owner, repo)
 	if err != nil {
 		return ""
 	}
@@ -685,8 +818,8 @@ func latestFullSemverTag(ctx context.Context, r *resolve.Resolver, nwo string) s
 	var best semverTriple
 	bestTag := ""
 	for _, t := range tags {
-		sv, ok := parserlock.ParseSemVer(t.Name)
-		if !ok || !sv.IsFull() || !sv.IsStable() {
+		sv, ok := tag.ParseVersion(t.Name)
+		if !ok || !sv.IsFull() || !sv.IsStable() || tag.Family(sv) != family {
 			continue
 		}
 		cur := semverTriple{sv.Major, sv.Minor, sv.Patch}
@@ -714,4 +847,50 @@ func looksLikeSHA(ref string) bool {
 		}
 	}
 	return true
+}
+
+// replaceOffHistoryFindings swaps the generic not-pinned finding for a bare
+// SHA that no upstream tag or branch contains with a finding that says so,
+// so the refusal doesn't read like a network failure. It returns the
+// unresolved entries it didn't convert.
+func replaceOffHistoryFindings(report *checks.Report, unresolved []pin.Entry) []pin.Entry {
+	var rest []pin.Entry
+	for _, e := range unresolved {
+		if e.Issue != "reverse-lookup" || !resolve.LooksLikeSHA(e.Ref) {
+			rest = append(rest, e)
+			continue
+		}
+		for _, wf := range e.Workflows {
+			for i := range report.Workflows {
+				wr := &report.Workflows[i]
+				if wr.Path != wf {
+					continue
+				}
+				kept := wr.Findings[:0]
+				for _, f := range wr.Findings {
+					if f.Category == checks.NotPinned && f.ActionRef != nil && strings.EqualFold(f.ActionRef.Owner+"/"+f.ActionRef.Repo, e.NWO) && f.ActionRef.Ref == e.Ref {
+						continue
+					}
+					kept = append(kept, f)
+				}
+				f := checks.Finding{
+					WorkflowPath: wf,
+					Category:     checks.UnreachablePin,
+					Severity:     checks.SeverityError,
+					Confidence:   checks.ConfidenceHigh,
+					Dependency:   &dep.Dependency{NWO: e.NWO, Ref: e.Ref, SHA: e.SHA},
+					Detail:       fmt.Sprintf("commit %s is not on any tag or branch of %s: it may be a fork or impostor commit served under the upstream name", parserlock.ShortSHA(e.SHA), e.NWO),
+					Remediation:  "use a current upstream tag instead",
+				}
+				// A composite's pin: only the composite can change it.
+				if len(e.RequiredBy) > 0 {
+					f.ParentNWO = e.RequiredBy[0]
+					f.Detail += fmt.Sprintf(" (used by %s)", f.ParentNWO)
+					f.Remediation = checks.UnreachableRemediation(f.ParentNWO, e.NWO)
+				}
+				wr.Findings = append(kept, f)
+			}
+		}
+	}
+	return rest
 }

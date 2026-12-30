@@ -28,15 +28,14 @@ func VerifyLocalCoverage(parsed []checks.ParsedWorkflow, store *lockfile.State) 
 				}
 				return pw.Refs
 			}(),
-			SelfActionFiles: pw.SelfActionFiles,
-			SelfActionRefs:  pw.SelfActionRefs,
-			Deps:            pw.ExistingDeps,
+			SelfActionRefs: pw.SelfActionRefs,
+			Deps:           pw.ExistingDeps,
 		}
 
 		if pw.LoadErr != nil {
 			wr.Findings = append(wr.Findings, checks.Finding{
 				WorkflowPath: pw.Path,
-				Category:     checks.NotPinned,
+				Category:     checks.InvalidWorkflow,
 				Severity:     checks.SeverityError,
 				Confidence:   checks.ConfidenceHigh,
 				Detail:       fmt.Sprintf("could not parse workflow: %v", pw.LoadErr),
@@ -83,10 +82,7 @@ func VerifyLocalCoverage(parsed []checks.ParsedWorkflow, store *lockfile.State) 
 			})
 		}
 
-		if len(pw.Refs) == 0 && len(pw.LocalPaths) == 0 {
-			results = append(results, wr)
-			continue
-		}
+		wr.Findings = append(wr.Findings, localActionFindings(pw)...)
 
 		// Use RunChecks with a nil resolver to get structural-only findings
 		// (NotPinned, ShaAsRef, RefChanged, Stale). No network calls.

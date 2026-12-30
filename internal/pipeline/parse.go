@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
@@ -21,6 +22,7 @@ import (
 // UI progress.
 func Diagnose(ctx context.Context, paths []string, r *resolve.Resolver, store *lockfile.State, pool *pinpool.Pool) *checks.Report {
 	parsed := ParseAll(paths, store)
+	keepActionFileNames(r, parsed)
 	if r != nil {
 		refs, _ := CollectResolvable(parsed)
 		if len(refs) > 0 {
@@ -28,6 +30,17 @@ func Diagnose(ctx context.Context, paths []string, r *resolve.Resolver, store *l
 		}
 	}
 	return DiagnoseParsed(ctx, parsed, r, store, pool)
+}
+
+// keepActionFileNames resolves every ref an in-repo `$/…` action file holds
+// under the name it is written with. Runs never write action files.
+func keepActionFileNames(r *resolve.Resolver, parsed []checks.ParsedWorkflow) {
+	if r == nil {
+		return
+	}
+	for _, pw := range parsed {
+		r.KeepWrittenNames(pw.SelfActionRefs)
+	}
 }
 
 // ParseAll loads and parses every workflow path, returning a slice in input
@@ -55,19 +68,83 @@ func ParseAll(paths []string, store *lockfile.State) []checks.ParsedWorkflow {
 		}
 		scan := wf.ExtractActionRefs()
 		selfScan := workflowfile.ScanSelfRepositoryActions(path, scan.SelfRepositoryActionRefs)
+		// A reference that can't be parsed is never skipped: the workflow
+		// would lock without it.
+		if bad := mergeStrings(scan.MalformedRefs, selfScan.MalformedRefs); len(bad) > 0 {
+			errs := make([]error, len(bad))
+			for i, msg := range bad {
+				errs[i] = errors.New(msg)
+			}
+			pw.LoadErr = errors.Join(errs...)
+			out = append(out, pw)
+			continue
+		}
 
+		pw.SHASpellings = lowercaseSHAs(scan.Refs, selfScan.Refs)
 		pw.Refs = mergeActionRefs(scan.Refs, selfScan.Refs)
-		// Refs inside `$/…` actions are rewritable too: their action file is
-		// rewritten alongside the workflow, so narrowing stays in sync.
-		pw.RewriteRefs = pw.Refs
-		pw.SelfActionFiles = selfScan.ActionFiles
+		pw.RewriteRefs = rewritableRefs(pw.Refs, selfScan.Refs)
+		pw.WorkflowRefs = scan.Refs
 		pw.SelfActionRefs = selfScan.Refs
-		pw.LocalPaths = mergeStrings(scan.LocalPaths, selfScan.LocalPaths)
+		pw.SelfActionFiles = selfScan.RefFiles
+		pw.LocalPaths = scan.LocalPaths
+		pw.NestedLocalUses = selfScan.LocalUses
 		pw.SelfRepositoryRefs = mergeStrings(scan.SelfRepositoryRefs, selfScan.SelfRepositoryRefs)
 		pw.SelfRepositoryRefErrs = mergeStrings(scan.SelfRepositoryRefErrs, selfScan.SelfRepositoryRefErrs)
 		pw.SelfRepositoryResolutionErrs = selfScan.Errors
-		pw.ParseWarnings = append(scan.Warnings, selfScan.Warnings...)
+		pw.Images = append(wf.ContainerImages(), selfScan.Images...)
 		out = append(out, pw)
+	}
+	return out
+}
+
+// lowercaseSHAs spells each full-SHA ref in groups canonically, in place,
+// so workflow refs match lockfile keys whatever case the source uses. It
+// returns each changed `uses:` as the source spells it, keyed to its
+// canonical form. The source itself is left as written.
+func lowercaseSHAs(groups ...[]parserlock.ActionRef) map[string]string {
+	var spellings map[string]string
+	for _, group := range groups {
+		for i, ref := range group {
+			canon := lockfile.CanonicalRef(ref.Ref)
+			if canon == ref.Ref {
+				continue
+			}
+			if spellings == nil {
+				spellings = map[string]string{}
+			}
+			spellings[ref.FullName()+"@"+ref.Ref] = ref.FullName() + "@" + canon
+			group[i].Ref = canon
+		}
+	}
+	return spellings
+}
+
+// rewritableRefs drops from refs every ref an in-repo `$/…` action file
+// holds, matched by repository and ref. Runs never write action files, and
+// the runner looks up each of those refs as written, so it keeps that
+// spelling everywhere it's written and locks under it. A full SHA is
+// matched by SHA alone: a renamed repository's old and new names resolve to
+// one commit, and a `$/…` action is also used from other repositories,
+// which run it without this lockfile, so its SHA is its only pin (#264).
+func rewritableRefs(refs, selfRefs []parserlock.ActionRef) []parserlock.ActionRef {
+	if len(selfRefs) == 0 {
+		return refs
+	}
+	held := make(map[string]bool, len(selfRefs))
+	for _, ref := range selfRefs {
+		if parserlock.IsFullSha(ref.Ref) {
+			held[strings.ToLower(ref.Ref)] = true
+		} else {
+			held[strings.ToLower(ref.NWO())+"@"+ref.Ref] = true
+		}
+	}
+	// Non-nil even when empty: a nil RewriteRefs means every ref.
+	out := make([]parserlock.ActionRef, 0, len(refs))
+	for _, ref := range refs {
+		if held[strings.ToLower(ref.Ref)] || held[strings.ToLower(ref.NWO())+"@"+ref.Ref] {
+			continue
+		}
+		out = append(out, ref)
 	}
 	return out
 }

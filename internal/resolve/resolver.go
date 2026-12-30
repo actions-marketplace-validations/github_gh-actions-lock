@@ -4,10 +4,14 @@ package resolve
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/dep"
 	"github.com/github/gh-actions-lock/internal/ghapi"
 	"github.com/github/gh-actions-lock/internal/pinpool"
@@ -70,6 +74,10 @@ type Resolver struct {
 	releaseBranchSF    singleflight.Group
 	tagObjectCache     syncmap.Map[ghapi.NWOSha, tagPeel]
 
+	// writtenNames holds refs that resolve under the name they are written
+	// with even when the repository was renamed. Set before resolving.
+	writtenNames map[ghapi.ActionRef]bool
+
 	// Test overrides (injected via With* options).
 	nowFn   func() time.Time
 	sleepFn func(context.Context, time.Duration)
@@ -107,10 +115,22 @@ func New(hostname string, pool *pinpool.Pool, opts ...Option) (*Resolver, error)
 		return nil, err
 	}
 	r.gh = c
+	r.hostname = c.Hostname
 	return r, nil
 }
 
 // --- Seeding (post-construction, deps come from lockfile loaded after resolver) ---
+
+// SeedHosts binds recorded repositories before caches or network work begin.
+func (r *Resolver) SeedHosts(deps []dep.Dependency) error {
+	for _, d := range deps {
+		owner, repo := d.OwnerRepo()
+		if err := r.gh.PinHost(owner, repo, d.Hostname); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // SeedBranchHints records a branch-of-record for each dep so subsequent
 // containing-branch scans try that branch first. Hints from a previous
@@ -129,7 +149,7 @@ func (r *Resolver) SeedBranchHints(deps []dep.Dependency) {
 }
 
 // SeedFromLockfile pre-warms the resolution cache so repeat runs skip
-// redundant API calls. Do NOT call with --rescan: seeding would hide
+// redundant API calls. Do NOT call with --relock: seeding would hide
 // ref movement.
 func (r *Resolver) SeedFromLockfile(deps []dep.Dependency) {
 	for _, d := range deps {
@@ -142,8 +162,62 @@ func (r *Resolver) SeedFromLockfile(deps []dep.Dependency) {
 		}
 		r.cache.Put(
 			ghapi.ForActionRef(owner, repo, d.Path, d.Ref),
-			resolvedEntry{dep: d},
+			resolvedEntry{dep: d, seeded: true},
 		)
+	}
+}
+
+// Seeded reports whether ref resolved from a lockfile seed rather than a
+// live read, so nothing has checked its manifest this run.
+func (r *Resolver) Seeded(ref parserlock.ActionRef) bool {
+	e, ok := r.cache.Get(cacheKey(ref))
+	return ok && e.seeded
+}
+
+// KeepWrittenNames makes refs resolve under the name they are written with,
+// as a remote composite's do: nothing rewrites the files that hold them, and
+// the runner looks each one up as written. Call it before resolving.
+func (r *Resolver) KeepWrittenNames(refs []parserlock.ActionRef) {
+	if r.writtenNames == nil {
+		r.writtenNames = make(map[ghapi.ActionRef]bool, len(refs))
+	}
+	for _, ref := range refs {
+		r.writtenNames[ghapi.ForActionRef(ref.Owner, ref.Repo, "", ref.Ref)] = true
+	}
+}
+
+// keepsWrittenName reports whether ref, written as orig and resolving to
+// the canonical name, stays as written. That holds when an action file
+// writes either spelling of the repository at that ref, under any path:
+// lock entries are keyed by repository and ref, so redirecting an alias
+// onto the action file's name would merge the two, and narrowing the
+// merged entry would drop the key the action file needs.
+func (r *Resolver) keepsWrittenName(orig parserlock.ActionRef, canonical string) bool {
+	if r.writtenNames[ghapi.ForActionRef(orig.Owner, orig.Repo, "", orig.Ref)] {
+		return true
+	}
+	owner, repo, ok := strings.Cut(canonical, "/")
+	return ok && r.writtenNames[ghapi.ForActionRef(owner, repo, "", orig.Ref)]
+}
+
+// Redirect re-labels the entry seeded for owner/repo under its canonical
+// name, keeping the locked commit: a rename of the same repository is no
+// reason to advance. orig is the ref as written, which the rewrite must
+// match exactly. Unseeded refs are left to live resolution.
+func (r *Resolver) Redirect(owner, repo string, orig parserlock.ActionRef, canonical string) {
+	if r.keepsWrittenName(orig, canonical) {
+		return
+	}
+	for _, key := range []ghapi.ActionRef{ghapi.ForActionRef(owner, repo, "", orig.Ref), ghapi.ForActionRef(owner, repo, orig.Path, orig.Ref)} {
+		e, ok := r.cache.Get(key)
+		if !ok {
+			continue
+		}
+		e.dep.NWO = canonical
+		if !slices.Contains(e.dep.OriginalRefs, orig) {
+			e.dep.OriginalRefs = append(e.dep.OriginalRefs, orig)
+		}
+		r.cache.Put(key, e)
 	}
 }
 
@@ -156,8 +230,15 @@ func (r *Resolver) Hostname() string { return r.hostname }
 func (r *Resolver) GHClient() *ghapi.Client { return r.gh }
 
 // RepoIDs returns the numeric owner ID and repo ID for a NWO.
-func (r *Resolver) RepoIDs(ctx context.Context, owner, repo string) (int64, int64, error) {
-	return r.gh.RepoIDs(ctx, owner, repo)
+func (r *Resolver) RepoIDs(ctx context.Context, hostname, owner, repo string) (int64, int64, error) {
+	client, err := r.gh.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return 0, 0, err
+	}
+	if hostname != client.Hostname {
+		return 0, 0, fmt.Errorf("%s/%s resolved on %s but metadata requested from %s", owner, repo, client.Hostname, hostname)
+	}
+	return client.RepoIDs(ctx, owner, repo)
 }
 
 // branchHint returns the branch previously recorded as containing sha in

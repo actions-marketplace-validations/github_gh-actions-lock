@@ -333,7 +333,13 @@ def golden_json_diff(expected, actual, path)
       diffs.concat(golden_json_diff(expected[i], actual[i], "#{path}[#{i}]"))
     end
   else
-    if expected != actual
+    expected_value = expected
+    actual_value = actual
+    if path.end_with?(".workflow", ".path") && expected.is_a?(String) && actual.is_a?(String)
+      expected_value = expected.tr("\\", "/")
+      actual_value = actual.tr("\\", "/")
+    end
+    if expected_value != actual_value
       diffs << "#{path}: expected #{expected.inspect}, got #{actual.inspect}"
     end
   end
@@ -342,7 +348,10 @@ end
 
 # ── Fixture data ────────────────────────────────────────────────────────
 
-CHECKOUT_SHA      = "de0fac2e4500dabe0009e67214ff5f5447ce83dd"
+# Real actions/checkout v4.2.2 commit; recorded v4 and main refs contain it.
+CHECKOUT_SHA      = "11bd71901bbe5b1630ceea73d27597364c9af683"
+# Real actions/checkout v4.2.0 commit; exact tags are peeled on every run.
+CHECKOUT_V420_SHA = "d632683dd7b4114ad314bca15554477dd762a938"
 SETUP_GO_SHA      = "4a3601121dd01d1626a1e23e37211e3254c1c06c"
 CACHE_SHA         = "27d5ce7f107fe9357f9df03efb73ab90386fccae"
 MAIN_BRANCH_SHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -437,7 +446,26 @@ LOCKFILE_TEMPLATES = {
       dependencies: {
         "actions/checkout@v4.2.0" => {
           "ref" => "v4.2.0",
-          "commit" => "sha1-#{CHECKOUT_SHA}",
+          "commit" => "sha1-#{CHECKOUT_V420_SHA}",
+          "owner_id" => 44036562,
+          "repo_id" => 197814629
+        }
+      }
+    )
+  },
+  # Exact tag v4.2.2 locked at v4.2.0's commit, an older commit in the
+  # tag's history: the lockfile rolled the release back.
+  "pinned_checkout_exact_behind" => -> {
+    build_lockfile(
+      workflows: {
+        ".github/workflows/ci.yml" => [
+          "actions/checkout@v4.2.2"
+        ]
+      },
+      dependencies: {
+        "actions/checkout@v4.2.2" => {
+          "ref" => "v4.2.2",
+          "commit" => "sha1-#{CHECKOUT_V420_SHA}",
           "owner_id" => 44036562,
           "repo_id" => 197814629
         }
@@ -542,13 +570,43 @@ def checkout_repo_rest(srv)
   end
 end
 
+# Answer the runner-parity query: the repo resolves under its own name and
+# every requested commit/tag exists at the locked SHA.
+def checkout_parity(body)
+  vars = body["variables"] || {}
+  data = {}
+  vars.each_key do |k|
+    next unless (m = k.match(/\Aoid(\d+)\z/))
+    i = m[1]
+    data["a#{i}"] = { nameWithOwner: "actions/checkout", databaseId: 197_814_629,
+                      commit: { oid: vars[k] }, tag: { oid: vars[k] }, head: { oid: vars[k] },
+                      tagRef: {}, headRef: {} }
+  end
+  [200, { "Content-Type" => "application/json" }, JSON.generate({ data: data })]
+end
+
+# Answer a read of locked manifests: each alias is a node action at the
+# commit it asked for.
+def checkout_manifests(body)
+  data = {}
+  (body["variables"] || {}).each do |k, v|
+    next unless (m = k.match(/\Aexpr(\d+)\z/))
+    data["a#{m[1]}"] = { nameWithOwner: "actions/checkout",
+                         object: { oid: v.delete_suffix("^{commit}"),
+                                   file: { object: { text: "name: Checkout\nruns:\n  using: node20\n" } } } }
+  end
+  [200, { "Content-Type" => "application/json" }, JSON.generate({ data: data })]
+end
+
 # Resolve actions/checkout to a moved ref's live SHA.
 def checkout_graphql_ref_move(srv, live_sha)
   srv.on(:POST, %r{/graphql$}) do |req|
     body = JSON.parse(req.body) rescue {}
     query = body["query"] || ""
 
-    if query.include?("expression")
+    if query.include?("commit: object(oid")
+      checkout_parity(body)
+    elsif query.include?("expression")
       [200, { "Content-Type" => "application/json" },
        JSON.generate({ data: { a0: {
          nameWithOwner: "actions/checkout",
@@ -571,7 +629,9 @@ def checkout_graphql_success(srv)
     body = JSON.parse(req.body) rescue {}
     query = body["query"] || ""
 
-    if query.include?("expression")
+    if query.include?("commit: object(oid")
+      checkout_parity(body)
+    elsif query.include?("expression")
       [200, { "Content-Type" => "application/json" },
        JSON.generate({ data: { a0: {
          nameWithOwner: "actions/checkout",
@@ -605,8 +665,8 @@ end
 # wire_checkout_fresh stubs a checkout pin whose v4 release published_at is
 # computed relative to now, so the tag is genuinely within the 3-day freshness
 # window every time the suite runs (a hardcoded date would rot). The scenario's
-# .github/dependabot.yml (laid via catalog fixtures.files) selects whether the
-# fresh-tag warning fires or is suppressed.
+# .github/dependabot.yml (laid via catalog fixtures.files) selects the
+# fresh-tag warning's window and wording.
 def wire_checkout_fresh(s, token)
   s.stub_server do |srv|
     checkout_graphql_success(srv)
@@ -619,7 +679,7 @@ def wire_checkout_fresh(s, token)
   end
   s.env("GH_TOKEN" => token)
   # Pin the user config path at an empty file so the subprocess can't read a
-  # developer's real ~/.config/gh-actions-lock/config.yml and suppress the nudge.
+  # developer's real ~/.config/gh-actions-lock/config.yml and change the nudge.
   s.env("GH_ACTIONS_LOCK_CONFIG" => "/dev/null")
 end
 
@@ -629,23 +689,45 @@ end
 # not listed here either use no stub or rely on catalog-level config.
 
 STUB_WIRING = {
+  verify_pinned_stub: ->(s) {
+    wire_checkout_success(s, "gho_fake_verify_token")
+  },
+  verify_json_combined: ->(s) {
+    wire_checkout_success(s, "gho_fake_verify_json_token")
+  },
   fresh_tag_warns_without_cooldown: ->(s) {
     wire_checkout_fresh(s, "gho_fake_fresh_warn_token")
   },
-  fresh_tag_suppressed_by_cooldown: ->(s) {
-    wire_checkout_fresh(s, "gho_fake_fresh_suppressed_token")
+  fresh_tag_warns_within_cooldown: ->(s) {
+    wire_checkout_fresh(s, "gho_fake_fresh_cooldown_token")
   },
   fresh_tag_zero_days_still_warns: ->(s) {
     wire_checkout_fresh(s, "gho_fake_fresh_zero_token")
   },
-  cooldown_ignored_keys_surface_in_readonly: ->(s) {
+  cooldown_ignored_keys_suppressed_in_readonly: ->(s) {
     wire_checkout_success(s, "gho_fake_cooldown_ignored_token")
+  },
+  local_actions_opaque: ->(s) {
+    wire_checkout_success(s, "gho_fake_local_actions_token")
   },
   migrate_local_actions_rewrite: ->(s) {
     wire_checkout_success(s, "gho_fake_migrate_token")
   },
   self_repository_shared_dependency: ->(s) {
     wire_checkout_success(s, "gho_fake_self_repository_token")
+  },
+
+  # Parity sees actions/checkout redirect to a new name with the same repo ID.
+  dbot_renamed_repo_warns: ->(s) {
+    s.stub_server do |srv|
+      srv.on(:POST, %r{/graphql$}) do |req|
+        parsed = JSON.parse(req.body)
+        next checkout_manifests(parsed) if parsed["query"].include?("file: file(path")
+        status, headers, body = checkout_parity(parsed)
+        [status, headers, body.gsub('"actions/checkout"', '"actions/checkout-renamed"')]
+      end
+    end
+    s.env("GH_TOKEN" => "gho_fake_renamed_token")
   },
 
   # SSO scenarios: catch-all 403 with X-GitHub-SSO header
@@ -657,7 +739,10 @@ STUB_WIRING = {
     s.stub_server do |srv|
       # No POST handler: any GraphQL request fails the scenario.
       srv.on(:GET, /.*/) do |req|
-        if req.path.include?("/commits/")
+        if (m = req.path.match(%r{/git/ref/(tags/v4)$}))
+          [200, { "Content-Type" => "application/json" },
+           JSON.generate({ ref: "refs/#{m[1]}", object: { sha: fake_sha, type: "commit" } })]
+        elsif req.path.include?("/commits/")
           [200, { "Content-Type" => "application/json" },
            JSON.generate({ sha: fake_sha })]
         elsif req.path.include?("/contents/")
@@ -705,10 +790,6 @@ STUB_WIRING = {
     end
     s.env("GH_TOKEN" => "gho_fake_mixed_test_token")
   },
-  rescan_inconclusive_fails: ->(s) {
-    s.stub_server { |srv| sso_403_all(srv) }
-    s.env("GH_TOKEN" => "gho_fake_rescan_token")
-  },
 
   # Error icon / record / prefix scenarios: SSO 403 as a reliable failure trigger
   unresolved_uses_error_icon: ->(s) {
@@ -752,6 +833,19 @@ STUB_WIRING = {
     end
     s.env("GH_TOKEN" => "gho_fake_500_token")
   },
+  verify_outage_retryable_blocks: ->(s) {
+    s.stub_server do |srv|
+      error_all(srv, 503, { message: "Service Unavailable" })
+    end
+    s.env("GH_TOKEN" => "gho_fake_outage_token")
+  },
+  # An SSO 403 is an answer, not an outage: keep the check inconclusive.
+  dbot_inconclusive_ref_blocks: ->(s) {
+    s.stub_server do |srv|
+      error_all(srv, 503, { message: "Service Unavailable" })
+    end
+    s.env("GH_TOKEN" => "gho_fake_inconclusive_token")
+  },
   api_unauthorized_401: ->(s) {
     s.stub_server do |srv|
       error_all(srv, 401, { message: "Bad credentials" })
@@ -786,6 +880,23 @@ STUB_WIRING = {
     s.env("GH_TOKEN" => "gho_fake_forgery_token")
   },
 
+  # Parity: tag v4.2.2 points at CHECKOUT_SHA and the locked v4.2.0 commit
+  # is in its history.
+  verify_exact_tag_behind_blocks: ->(s) {
+    s.stub_server do |srv|
+      srv.on(:POST, %r{/graphql$}) do |req|
+        status, headers, body = checkout_parity(JSON.parse(req.body))
+        [status, headers, body.gsub(%("tag":{"oid":"#{CHECKOUT_V420_SHA}"}), %("tag":{"oid":"#{CHECKOUT_SHA}"}))]
+      end
+      checkout_repo_rest(srv)
+      srv.on(:GET, %r{/repos/actions/checkout/compare/#{CHECKOUT_V420_SHA}\.\.\.#{CHECKOUT_SHA}}) do |_req|
+        [200, { "Content-Type" => "application/json" },
+         JSON.generate({ status: "ahead", merge_base_commit: { sha: CHECKOUT_V420_SHA } })]
+      end
+    end
+    s.env("GH_TOKEN" => "gho_fake_exact_tag_behind_token")
+  },
+
   # Relock scenario: branch ref recorded at a stale ancestor SHA; --relock
   # bumps it to the live head (MAIN_BRANCH_SHA).
   relock_bumps_stale_branch_ref: ->(s) {
@@ -808,7 +919,7 @@ STUB_WIRING = {
 CUSTOM_ASSERTIONS = {
   self_repository_shared_dependency: ->(s) {
     s.assert_custom do |r|
-      binary = File.expand_path("../../gh-actions-lock", __dir__)
+      binary = File.expand_path("../../gh-actions-lock#{RbConfig::CONFIG["EXEEXT"]}", __dir__)
       stdout, stderr, status = Open3.capture3(binary, "--verify-local", chdir: r.dir)
       unless status.success?
         s.failures << "second-pass --verify-local failed (lockfile did not converge):\n#{stdout}#{stderr}"

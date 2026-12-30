@@ -38,6 +38,10 @@ type RepoRelease struct {
 
 // Releases lists a repository's most recent releases (up to 30).
 func (c *Client) Releases(ctx context.Context, owner, repo string) ([]RepoRelease, error) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
 	path := fmt.Sprintf("repos/%s/%s/releases?per_page=30",
 		url.PathEscape(owner), url.PathEscape(repo))
 
@@ -52,7 +56,7 @@ func (c *Client) Releases(ctx context.Context, owner, repo string) ([]RepoReleas
 				return nil, fmt.Errorf("anonymous fallback fetching releases for %s/%s: %w", owner, repo, anonErr)
 			}
 		} else {
-			return nil, fmt.Errorf("fetching releases for %s/%s: %w", owner, repo, err)
+			return nil, fmt.Errorf("fetching releases for %s/%s: %w", owner, repo, c.ssoErr(owner, err))
 		}
 	}
 
@@ -89,6 +93,10 @@ func (c *Client) RepoMetadata(ctx context.Context, owner, repo string) (RepoMeta
 // CommitSHA resolves a ref (branch, tag, or SHA) to its commit SHA via the
 // repos/commits endpoint.
 func (c *Client) CommitSHA(ctx context.Context, owner, repo, ref string) (string, error) {
+	c, err := c.ForRepo(ctx, owner, repo)
+	if err != nil {
+		return "", err
+	}
 	path := fmt.Sprintf("repos/%s/%s/commits/%s",
 		url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(ref))
 
@@ -101,7 +109,7 @@ func (c *Client) CommitSHA(ctx context.Context, owner, repo, ref string) (string
 				return "", fmt.Errorf("anonymous fallback resolving %s/%s@%s: %w", owner, repo, ref, anonErr)
 			}
 		} else {
-			return "", fmt.Errorf("resolving %s/%s@%s: %w", owner, repo, ref, err)
+			return "", fmt.Errorf("resolving %s/%s@%s: %w", owner, repo, ref, c.ssoErr(owner, err))
 		}
 	}
 	return result.SHA, nil

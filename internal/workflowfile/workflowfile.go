@@ -7,17 +7,29 @@ package workflowfile
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
+	"github.com/github/gh-actions-lock/internal/uses"
 	"gopkg.in/yaml.v3"
 )
 
 var errPathOutsideRoot = errors.New("path resolves outside repository root")
+
+// SyntaxError reports content that isn't valid YAML, as opposed to a file
+// that couldn't be read or a document that parsed but was rejected.
+type SyntaxError struct {
+	Err error
+}
+
+func (e *SyntaxError) Error() string { return "parsing workflow YAML: " + e.Err.Error() }
+
+func (e *SyntaxError) Unwrap() error { return e.Err }
 
 // File is the parsed workflow YAML the CLI rewrites in-place.
 // It carries the original byte content alongside the parsed node tree so
@@ -45,7 +57,7 @@ func Parse(path string, content []byte) (*File, error) {
 		Content: content,
 	}
 	if err := yaml.Unmarshal(content, &f.root); err != nil {
-		return nil, fmt.Errorf("parsing workflow YAML: %w", err)
+		return nil, &SyntaxError{Err: err}
 	}
 
 	var invalid []string
@@ -76,21 +88,6 @@ func usesExpressionErr(values []string) error {
 	return fmt.Errorf("`uses:` can't contain an expression: %s", strings.Join(values, ", "))
 }
 
-func appendDockerWarning(warnings *[]string, seen map[string]bool, value string) bool {
-	if !strings.HasPrefix(value, "docker://") {
-		return false
-	}
-	if seen[value] {
-		return true
-	}
-	seen[value] = true
-	if strings.Contains(strings.TrimPrefix(value, "docker://"), "@") {
-		return true
-	}
-	*warnings = append(*warnings, fmt.Sprintf("%s is not covered by the actions lockfile; container image tags are mutable", value))
-	return true
-}
-
 // RefScan is the classified result of walking a workflow's `uses:` values.
 type RefScan struct {
 	// Refs are remote repository action references (owner/repo[/path]@ref).
@@ -107,8 +104,9 @@ type RefScan struct {
 	SelfRepositoryActionRefs []string
 	// SelfRepositoryRefErrs are malformed `$/…@ref` values — the invalid form.
 	SelfRepositoryRefErrs []string
-	// Warnings are non-fatal parse notes (e.g. expression-based uses:).
-	Warnings []string
+	// MalformedRefs are the errors for `uses:` values the Actions backend
+	// rejects (uses.Invalid). They are never skipped.
+	MalformedRefs []string
 }
 
 // ExtractActionRefs finds and classifies all uses: references in the workflow.
@@ -118,7 +116,6 @@ func (f *File) ExtractActionRefs() RefScan {
 	seenLocal := make(map[string]bool)
 	seenSelf := make(map[string]bool)
 	seenSelfAction := make(map[string]bool)
-	seenDocker := make(map[string]bool)
 
 	walkUses(&f.root, func(value string, stepLevel bool) {
 		value = strings.TrimSpace(value)
@@ -154,15 +151,21 @@ func (f *File) ExtractActionRefs() RefScan {
 			}
 			return
 		}
-		if appendDockerWarning(&scan.Warnings, seenDocker, value) {
-			return
+		pos := uses.Job
+		if stepLevel {
+			pos = uses.Step
 		}
-		actionRef := parserlock.ParseActionRef(value)
-		if actionRef != nil {
-			dedupKey := actionRef.FullName() + "@" + actionRef.Ref
+		switch c := uses.Classify(value, pos); c.Kind {
+		case uses.Invalid:
+			if !seen[value] {
+				seen[value] = true
+				scan.MalformedRefs = append(scan.MalformedRefs, c.Err().Error())
+			}
+		case uses.Action:
+			dedupKey := c.Action.FullName() + "@" + c.Action.Ref
 			if !seen[dedupKey] {
 				seen[dedupKey] = true
-				scan.Refs = append(scan.Refs, *actionRef)
+				scan.Refs = append(scan.Refs, c.Action)
 			}
 		}
 	})
@@ -176,12 +179,38 @@ type SelfRepositoryActionScan struct {
 	Refs                  []parserlock.ActionRef
 	SelfRepositoryRefs    []string
 	SelfRepositoryRefErrs []string
-	LocalPaths            []string
-	// ActionFiles are the in-repo action definition files visited, in visit
-	// order. Refs in these files are rewritable source, unlike `$/…` itself.
-	ActionFiles []string
-	Errors      []string
-	Warnings    []string
+	// LocalUses are the `./…` uses inside the scanned actions, each with the
+	// `$/…` action that contains it.
+	LocalUses     []LocalUse
+	MalformedRefs []string
+	Errors        []string
+	// Images are the mutable `docker://` steps in the visited actions.
+	Images []uses.Image
+	// RefFiles maps RefFileKey of each ref in Refs to the repo-relative
+	// action files that use it.
+	RefFiles map[string][]string
+}
+
+// RefFileKey keys a remote ref by owner/repo (case-insensitive), sub-action
+// path and ref, with a full SHA in lowercase as lockfile lookups spell it.
+func RefFileKey(a parserlock.ActionRef) string {
+	key := strings.ToLower(a.NWO())
+	if a.Path != "" {
+		key += "/" + a.Path
+	}
+	ref := a.Ref
+	if parserlock.IsFullSha(ref) {
+		ref = strings.ToLower(ref)
+	}
+	return key + "@" + ref
+}
+
+// LocalUse is a `./…` use and the `$/…` action whose steps contain it.
+type LocalUse struct {
+	Path   string
+	Parent string
+	// File is Parent's repo-relative action file.
+	File string
 }
 
 // ScanSelfRepositoryActions recursively reads in-repo actions reached through
@@ -194,9 +223,13 @@ func ScanSelfRepositoryActions(workflowPath string, actionRefs []string) SelfRep
 		return scan
 	}
 
-	repoRoot := findRepoRoot(workflowPath)
+	repoRoot, err := findRepoRoot(workflowPath)
+	if err != nil {
+		scan.Errors = append(scan.Errors, fmt.Sprintf("can't inspect self repository actions: %v", err))
+		return scan
+	}
 	if repoRoot == "" {
-		scan.Errors = append(scan.Errors, "can't inspect self repository actions: not in a git repository")
+		scan.Errors = append(scan.Errors, "can't inspect self repository actions: not in a git repository (set "+RepoRootEnv+" to override)")
 		return scan
 	}
 
@@ -213,8 +246,7 @@ func ScanSelfRepositoryActions(workflowPath string, actionRefs []string) SelfRep
 	seenRefs := make(map[string]bool)
 	seenSelf := make(map[string]bool)
 	seenInvalid := make(map[string]bool)
-	seenLocal := make(map[string]bool)
-	seenDocker := make(map[string]bool)
+	seenLocal := make(map[LocalUse]bool)
 
 	for len(pending) > 0 {
 		current := pending[0]
@@ -243,13 +275,13 @@ func ScanSelfRepositoryActions(workflowPath string, actionRefs []string) SelfRep
 			continue
 		}
 
-		uses, actionPath, err := readActionUses(repoRoot, actionDir)
+		actionUses, name, err := readActionUses(repoRoot, actionDir)
 		if err != nil {
 			scan.Errors = append(scan.Errors, fmt.Sprintf("can't inspect self repository action %s: %v", current.ref, err))
 			continue
 		}
-		scan.ActionFiles = append(scan.ActionFiles, actionPath)
-		for _, rawUse := range uses {
+		file := path.Join(filepath.ToSlash(relPath), name)
+		for _, rawUse := range actionUses {
 			use := strings.TrimSpace(rawUse)
 			switch {
 			case SelfRepositoryRefHasVersion(use):
@@ -264,20 +296,36 @@ func ScanSelfRepositoryActions(workflowPath string, actionRefs []string) SelfRep
 				}
 				pending = append(pending, pendingAction{ref: use, depth: current.depth + 1})
 			case strings.HasPrefix(use, "./"):
-				if !seenLocal[use] {
-					seenLocal[use] = true
-					scan.LocalPaths = append(scan.LocalPaths, use)
+				if lu := (LocalUse{Path: use, Parent: current.ref, File: file}); !seenLocal[lu] {
+					seenLocal[lu] = true
+					scan.LocalUses = append(scan.LocalUses, lu)
 				}
-			case appendDockerWarning(&scan.Warnings, seenDocker, use):
+			case strings.HasPrefix(use, "docker://"):
+				img, ok := uses.ClassifyImage(use)
+				img.Where = current.ref
+				if ok && !slices.Contains(scan.Images, img) {
+					scan.Images = append(scan.Images, img)
+				}
 			default:
-				actionRef := parserlock.ParseActionRef(use)
-				if actionRef == nil {
-					continue
-				}
-				key := actionRef.FullName() + "@" + actionRef.Ref
-				if !seenRefs[key] {
-					seenRefs[key] = true
-					scan.Refs = append(scan.Refs, *actionRef)
+				switch c := uses.Classify(use, uses.Step); c.Kind {
+				case uses.Invalid:
+					if !seenRefs[use] {
+						seenRefs[use] = true
+						scan.MalformedRefs = append(scan.MalformedRefs, c.Err().Error())
+					}
+				case uses.Action:
+					key := c.Action.FullName() + "@" + c.Action.Ref
+					if !seenRefs[key] {
+						seenRefs[key] = true
+						scan.Refs = append(scan.Refs, c.Action)
+					}
+					fk := RefFileKey(c.Action)
+					if !slices.Contains(scan.RefFiles[fk], file) {
+						if scan.RefFiles == nil {
+							scan.RefFiles = map[string][]string{}
+						}
+						scan.RefFiles[fk] = append(scan.RefFiles[fk], file)
+					}
 				}
 			}
 		}
@@ -317,106 +365,29 @@ func DiscoverWorkflowsIn(dir string) ([]string, error) {
 	return paths, nil
 }
 
-// FindRepoRoot returns the git repository root containing startPath, or "" when
-// startPath is not inside a git repository.
-func FindRepoRoot(startPath string) string {
-	return findRepoRoot(startPath)
-}
-
-// DiscoverCompositeActionFiles walks the repository rooted at root and returns
-// the paths of all action definition files (action.yml / action.yaml). The
-// .git directory is skipped. Non-composite action files are included; callers
-// migrate them with MigrateLocalActionsToSelfRepository, which no-ops when a file has
-// no local `./…` steps.
-func DiscoverCompositeActionFiles(root string) ([]string, error) {
-	if root == "" {
-		return nil, nil
-	}
-	var paths []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Name() == "action.yml" || d.Name() == "action.yaml" {
-			if err := ValidatePathWithinRoot(root, p); err != nil {
-				return err
-			}
-			info, err := os.Stat(p)
-			if err != nil {
-				return err
-			}
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("action definition %s is not a regular file", p)
-			}
-			paths = append(paths, p)
-		}
-		return nil
-	})
+// IsActionFile reports whether path is an action definition rather than a
+// workflow: a top-level runs key and no jobs key. It goes by content, not
+// name, so a workflow named action.yml passes and a case variant or symlink
+// of an action file doesn't.
+func IsActionFile(path string) bool {
+	content, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("discovering action files under %s: %w", root, err)
+		return false
 	}
-	sort.Strings(paths)
-	return paths, nil
+	var doc map[string]yaml.Node
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		return false
+	}
+	_, runs := doc["runs"]
+	_, jobs := doc["jobs"]
+	return runs && !jobs
 }
 
-// ExtractLocalCompositeRefs reads action.yml files from local paths relative
-// to the workflow file's directory and returns any repository action refs
-// found in their steps.
-func ExtractLocalCompositeRefs(workflowPath string, localPaths []string) ([]parserlock.ActionRef, []string) {
-	var refs []parserlock.ActionRef
-	var warnings []string
-	seen := make(map[string]bool)
-
-	repoRoot := findRepoRoot(workflowPath)
-	if repoRoot == "" {
-		if len(localPaths) > 0 {
-			warnings = append(warnings, "can't resolve local action paths: not in a git repository")
-		}
-		return nil, warnings
-	}
-
-	for _, localPath := range localPaths {
-		relPath := strings.TrimPrefix(localPath, "./")
-		actionDir := filepath.Join(repoRoot, relPath)
-		if !isWithinRoot(repoRoot, actionDir) {
-			warnings = append(warnings, fmt.Sprintf("refusing to read action file outside repo root: %s", localPath))
-			continue
-		}
-
-		actionContent, err := os.ReadFile(filepath.Join(actionDir, "action.yml"))
-		if err != nil {
-			actionContent, err = os.ReadFile(filepath.Join(actionDir, "action.yaml"))
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("can't read action file for %s: %v", localPath, err))
-				continue
-			}
-		}
-
-		uses, parseErr := parseActionYAMLForUses(actionContent)
-		if parseErr != nil {
-			warnings = append(warnings, fmt.Sprintf("can't parse action file for %s: %v", localPath, parseErr))
-			continue
-		}
-
-		for _, use := range uses {
-			actionRef := parserlock.ParseActionRef(use)
-			if actionRef != nil {
-				dedupKey := actionRef.FullName() + "@" + actionRef.Ref
-				if !seen[dedupKey] {
-					seen[dedupKey] = true
-					refs = append(refs, *actionRef)
-				}
-			}
-		}
-	}
-
-	return refs, warnings
+// FindRepoRoot returns the repository root containing startPath, or "" when
+// startPath is not inside a git repository. RepoRootEnv overrides discovery;
+// an unusable override is an error.
+func FindRepoRoot(startPath string) (string, error) {
+	return findRepoRoot(startPath)
 }
 
 // walkUses visits `uses:` values at the only places GitHub Actions honors
@@ -425,8 +396,18 @@ func ExtractLocalCompositeRefs(workflowPath string, localPaths []string) ([]pars
 // anywhere else (an env var, a `with:` input) is ordinary data, not a
 // reference.
 func walkUses(node *yaml.Node, fn func(value string, stepLevel bool)) {
+	walkUsesNodes(node, func(valueNode *yaml.Node, stepLevel bool) {
+		if use := scalarValue(resolveAlias(valueNode)); use != "" {
+			fn(use, stepLevel)
+		}
+	})
+}
+
+// walkUsesNodes is walkUses over the `uses:` value nodes as written: an
+// aliased value is passed as its alias node, not the anchored target.
+func walkUsesNodes(node *yaml.Node, fn func(valueNode *yaml.Node, stepLevel bool)) {
 	root := resolveAlias(documentRoot(node))
-	walkStepUses(mapValue(root, "runs"), fn)
+	walkStepUsesNodes(mapValue(root, "runs"), compositeSteps, fn)
 
 	jobs := mapValue(root, "jobs")
 	if jobs == nil || jobs.Kind != yaml.MappingNode {
@@ -437,28 +418,74 @@ func walkUses(node *yaml.Node, fn func(value string, stepLevel bool)) {
 		if job == nil || job.Kind != yaml.MappingNode {
 			continue
 		}
-		if use := scalarValue(mapValue(job, "uses")); use != "" {
+		if use := rawMapValue(job, "uses"); use != nil {
 			fn(use, false)
 		}
-		walkStepUses(job, fn)
+		walkStepUsesNodes(job, jobSteps, fn)
 	}
 }
 
-// walkStepUses visits the `uses:` of each step in owner's `steps:` sequence.
-func walkStepUses(owner *yaml.Node, fn func(value string, stepLevel bool)) {
-	steps := mapValue(owner, "steps")
-	if steps == nil || steps.Kind != yaml.SequenceNode {
-		return
-	}
-	for _, stepNode := range steps.Content {
-		step := resolveAlias(stepNode)
-		if step == nil || step.Kind != yaml.MappingNode {
-			continue
+// stepUsesNodes returns the step-level `uses:` value nodes: the only `uses:`
+// values a lockfile rewrite may touch. Job-level `uses:` calls a reusable
+// workflow, which the lockfile doesn't lock (#179), and a `uses` key anywhere
+// else is data.
+func stepUsesNodes(node *yaml.Node) map[*yaml.Node]bool {
+	nodes := make(map[*yaml.Node]bool)
+	walkUsesNodes(node, func(valueNode *yaml.Node, stepLevel bool) {
+		if stepLevel {
+			nodes[valueNode] = true
 		}
-		if use := scalarValue(mapValue(step, "uses")); use != "" {
+	})
+	return nodes
+}
+
+// stepsContext is where a `steps:` sequence appears.
+type stepsContext int
+
+const (
+	// jobSteps is `jobs.<id>.steps`, which may contain `parallel:` groups.
+	jobSteps stepsContext = iota
+	// compositeSteps is `runs.steps`; composite actions don't support `parallel:`.
+	compositeSteps
+)
+
+// walkStepUses visits the `uses:` of each step in owner's `steps:` sequence.
+// A `parallel:` group is a flat list of steps; it is not walked recursively.
+func walkStepUses(owner *yaml.Node, ctx stepsContext, fn func(value string, stepLevel bool)) {
+	walkStepUsesNodes(owner, ctx, func(valueNode *yaml.Node, stepLevel bool) {
+		if use := scalarValue(resolveAlias(valueNode)); use != "" {
+			fn(use, stepLevel)
+		}
+	})
+}
+
+func walkStepUsesNodes(owner *yaml.Node, ctx stepsContext, fn func(valueNode *yaml.Node, stepLevel bool)) {
+	for _, step := range stepMappings(mapValue(owner, "steps")) {
+		if use := rawMapValue(step, "uses"); use != nil {
 			fn(use, true)
 		}
+		if ctx != jobSteps {
+			continue
+		}
+		for _, inner := range stepMappings(mapValue(step, "parallel")) {
+			if use := rawMapValue(inner, "uses"); use != nil {
+				fn(use, true)
+			}
+		}
 	}
+}
+
+func stepMappings(steps *yaml.Node) []*yaml.Node {
+	if steps == nil || steps.Kind != yaml.SequenceNode {
+		return nil
+	}
+	var out []*yaml.Node
+	for _, node := range steps.Content {
+		if step := resolveAlias(node); step != nil && step.Kind == yaml.MappingNode {
+			out = append(out, step)
+		}
+	}
+	return out
 }
 
 func documentRoot(node *yaml.Node) *yaml.Node {
@@ -478,12 +505,16 @@ func resolveAlias(node *yaml.Node) *yaml.Node {
 }
 
 func mapValue(node *yaml.Node, key string) *yaml.Node {
+	return resolveAlias(rawMapValue(node, key))
+}
+
+func rawMapValue(node *yaml.Node, key string) *yaml.Node {
 	if node == nil || node.Kind != yaml.MappingNode {
 		return nil
 	}
 	for i := 0; i < len(node.Content)-1; i += 2 {
 		if node.Content[i].Kind == yaml.ScalarNode && node.Content[i].Value == key {
-			return resolveAlias(node.Content[i+1])
+			return node.Content[i+1]
 		}
 	}
 	return nil
@@ -527,21 +558,103 @@ func walkYAMLNodesDepth(node *yaml.Node, fn func(keyNode, valueNode *yaml.Node),
 	}
 }
 
-func findRepoRoot(startPath string) string {
+// RepoRootEnv overrides `.git` discovery for callers relocking a partial
+// checkout without `.git`. The workflow's directory must lie inside it.
+const RepoRootEnv = "GH_ACTIONS_LOCK_REPO_ROOT"
+
+// findRepoRoot returns the repository root containing startPath. It honours
+// RepoRootEnv when set; otherwise it walks up for `.git` and returns "" with a
+// nil error when none is found. A non-nil error means the override is unusable.
+func findRepoRoot(startPath string) (string, error) {
 	absPath, err := filepath.Abs(filepath.Dir(startPath))
 	if err != nil {
-		return ""
+		return "", nil
+	}
+	if root := os.Getenv(RepoRootEnv); root != "" {
+		return overrideRepoRoot(root, absPath)
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(absPath, ".git")); err == nil {
-			return absPath
+			return absPath, nil
 		}
 		parent := filepath.Dir(absPath)
 		if parent == absPath {
-			return ""
+			return "", nil
 		}
 		absPath = parent
 	}
+}
+
+func overrideRepoRoot(root, startDir string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("%s=%s: %w", RepoRootEnv, root, err)
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("%s=%s: %w", RepoRootEnv, root, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s=%s: not a directory", RepoRootEnv, root)
+	}
+	if err := ValidatePathWithinRoot(absRoot, startDir); err != nil {
+		return "", fmt.Errorf("%s=%s does not contain %s", RepoRootEnv, root, startDir)
+	}
+	return absRoot, nil
+}
+
+// ValidateInRepo rejects a path that resolves, through symlinks, outside the
+// repository containing it. A path outside any repository, or one that does
+// not exist yet, has nothing to escape.
+func ValidateInRepo(path string) error {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	}
+	root, err := findRepoRoot(path)
+	if err != nil || root == "" {
+		return err
+	}
+	return ValidatePathWithinRoot(root, path)
+}
+
+// LocalActionRemoteUses returns the remote actions that the composite at the
+// `./…` path localPath uses, directly or through further `./…` actions, read
+// from the checkout containing workflowPath. It returns nil when the action
+// can't be read there: the runner workspace may hold something else, so
+// nothing is known about it.
+func LocalActionRemoteUses(workflowPath, localPath string) []string {
+	root, err := findRepoRoot(workflowPath)
+	if err != nil || root == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	queue := []string{localPath}
+	for len(queue) > 0 {
+		local := queue[0]
+		queue = queue[1:]
+		actionDir := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(local, "./")))
+		if seen[actionDir] || !isWithinRoot(root, actionDir) {
+			continue
+		}
+		seen[actionDir] = true
+		actionUses, _, err := readActionUses(root, actionDir)
+		if err != nil {
+			continue
+		}
+		for _, use := range actionUses {
+			use = strings.TrimSpace(use)
+			switch uses.Classify(use, uses.Step).Kind {
+			case uses.Action:
+				if !slices.Contains(out, use) {
+					out = append(out, use)
+				}
+			case uses.Local:
+				queue = append(queue, use)
+			}
+		}
+	}
+	return out
 }
 
 func isWithinRoot(root, candidate string) bool {
@@ -570,7 +683,7 @@ func ValidatePathWithinRoot(root, candidate string) error {
 	if err != nil {
 		return fmt.Errorf("resolving repository root %s: %w", root, err)
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	resolvedRoot, err := evalSymlinks(absRoot)
 	if err != nil {
 		return fmt.Errorf("resolving repository root %s: %w", root, err)
 	}
@@ -578,7 +691,7 @@ func ValidatePathWithinRoot(root, candidate string) error {
 	if err != nil {
 		return fmt.Errorf("resolving repository path %s: %w", candidate, err)
 	}
-	resolvedCandidate, err := filepath.EvalSymlinks(absCandidate)
+	resolvedCandidate, err := evalSymlinks(absCandidate)
 	if err != nil {
 		return fmt.Errorf("resolving repository path %s: %w", candidate, err)
 	}
@@ -621,8 +734,7 @@ func parseActionYAMLForUses(content []byte) ([]string, error) {
 	return uses, nil
 }
 
-// readActionUses returns the `uses:` values of an in-repo action definition
-// along with the file they were read from, so callers can rewrite that file.
+// readActionUses returns the `uses:` values of an in-repo action definition.
 func readActionUses(repoRoot, actionDir string) ([]string, string, error) {
 	var lastErr error
 	for _, name := range []string{"action.yml", "action.yaml"} {
@@ -643,7 +755,7 @@ func readActionUses(repoRoot, actionDir string) ([]string, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("parsing %s: %w", name, err)
 		}
-		return uses, actionPath, nil
+		return uses, name, nil
 	}
 	return nil, "", fmt.Errorf("reading action.yml or action.yaml: %w", lastErr)
 }

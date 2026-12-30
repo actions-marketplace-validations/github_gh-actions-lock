@@ -3,23 +3,48 @@ package ghapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/cli/go-gh/v2/pkg/api"
 )
 
 // anonProbeCache caches per-owner results of unauthenticated access probes.
 // true = anonymous access confirmed working, false = not accessible.
+// Only definitive answers are cached; rate limits and 5xx are retried.
 var anonProbeCache sync.Map // map[string]bool
+
+// anonRateLimited marks owners whose anonymous fallback was last skipped
+// because the unauthenticated rate limit was exhausted.
+var anonRateLimited sync.Map // map[string]struct{}
+
+// SSORateLimitedError reports a SAML-blocked token whose anonymous fallback
+// was rate-limited. The message reuses the SSO guidance so callers render
+// the same authorization hint.
+type SSORateLimitedError struct {
+	Host, Owner string
+	Err         error
+}
+
+func (e *SSORateLimitedError) Error() string {
+	return ssoRequiredMessage(e.Host, e.Owner) + " (the anonymous fallback for public repositories was rate-limited)"
+}
+
+func (e *SSORateLimitedError) Unwrap() error { return e.Err }
 
 // SSOFallbackEligible reports whether the given owner's repos can be
 // accessed anonymously when SSO blocks authenticated access. On first
 // call for an owner, it probes the GitHub API with an unauthenticated
-// request to determine accessibility, then caches the result.
+// request to determine accessibility, then caches a definitive result.
 func (c *Client) SSOFallbackEligible(ctx context.Context, owner string) bool {
+	if IsProxima(c.Hostname) {
+		return false
+	}
 	key := c.anonBase() + "/" + owner
 	if v, ok := anonProbeCache.Load(key); ok {
 		return v.(bool)
@@ -42,12 +67,44 @@ func (c *Client) SSOFallbackEligible(ctx context.Context, owner string) bool {
 	}
 	resp.Body.Close()
 
-	eligible := resp.StatusCode == http.StatusOK
-	anonProbeCache.Store(key, eligible)
-	return eligible
+	anonRateLimited.Delete(key)
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		anonProbeCache.Store(key, true)
+		return true
+	case isRateLimited(resp):
+		anonRateLimited.Store(key, struct{}{})
+		return false
+	case resp.StatusCode >= 500:
+		return false
+	}
+	anonProbeCache.Store(key, false)
+	return false
+}
+
+func isRateLimited(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusTooManyRequests:
+		return true
+	case http.StatusForbidden:
+		return resp.Header.Get("X-RateLimit-Remaining") == "0" || resp.Header.Get("Retry-After") != ""
+	}
+	return false
+}
+
+// ssoErr upgrades a SAML block to SSORateLimitedError when the anonymous
+// fallback for owner was skipped because of a rate limit.
+func (c *Client) ssoErr(owner string, err error) error {
+	if _, limited := anonRateLimited.Load(c.anonBase() + "/" + owner); limited && IsSAMLEnforcement(err) {
+		return &SSORateLimitedError{Host: c.Hostname, Owner: owner, Err: err}
+	}
+	return err
 }
 
 func (c *Client) repoFallbackEligible(ctx context.Context, owner, repo string, err error) bool {
+	if IsProxima(c.Hostname) {
+		return false
+	}
 	code, _ := StatusCode(err)
 	if !IsSAMLEnforcement(err) && code != http.StatusUnauthorized {
 		return false
@@ -116,8 +173,17 @@ func (c *Client) anonGet(ctx context.Context, path string, dest any) error {
 	}
 	defer resp.Body.Close()
 
+	parts := strings.SplitN(path, "/", 3)
+	if len(parts) > 1 && !isRateLimited(resp) {
+		anonRateLimited.Delete(c.anonBase() + "/" + parts[1])
+	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, path)
+		herr := &api.HTTPError{StatusCode: resp.StatusCode, RequestURL: req.URL, Headers: resp.Header}
+		if isRateLimited(resp) && !c.restOnly && len(parts) > 1 {
+			anonRateLimited.Store(c.anonBase()+"/"+parts[1], struct{}{})
+			return &SSORateLimitedError{Host: c.Hostname, Owner: parts[1], Err: herr}
+		}
+		return c.publicErr(herr)
 	}
 	return json.NewDecoder(resp.Body).Decode(dest)
 }
@@ -125,7 +191,7 @@ func (c *Client) anonGet(ctx context.Context, path string, dest any) error {
 // anonListBranches fetches branches for a public repo without authentication.
 func (c *Client) anonListBranches(ctx context.Context, owner, repo string) ([]BranchHead, error) {
 	var all []BranchHead
-	for page := 1; page <= 3; page++ {
+	for page := 1; ; page++ {
 		path := fmt.Sprintf("repos/%s/%s/branches?per_page=100&page=%d",
 			url.PathEscape(owner), url.PathEscape(repo), page)
 		var resp []struct {
@@ -231,9 +297,7 @@ func (c *Client) anonPeelTagObject(ctx context.Context, owner, repo, sha string)
 // anonCompareCommits reports whether sha is an ancestor of branchHeadSHA
 // using unauthenticated REST.
 func (c *Client) anonCompareCommits(ctx context.Context, owner, repo, sha, branchHeadSHA string) (bool, error) {
-	path := fmt.Sprintf("repos/%s/%s/compare/%s...%s",
-		url.PathEscape(owner), url.PathEscape(repo),
-		url.PathEscape(sha), url.PathEscape(branchHeadSHA))
+	path := comparePath(owner, repo, sha, branchHeadSHA)
 	var resp compareResponse
 	if err := c.anonGet(ctx, path, &resp); err != nil {
 		return false, err
@@ -246,10 +310,20 @@ func (c *Client) anonCompareCommits(ctx context.Context, owner, repo, sha, branc
 // repos and is used as a fallback when SSO blocks the authenticated path.
 func (c *Client) resolveAnonymous(ctx context.Context, ref ActionFileRequest) ActionFileResult {
 	result := ActionFileResult{
-		Owner: ref.Owner,
-		Repo:  ref.Repo,
-		Path:  ref.Path,
-		Ref:   ref.Ref,
+		Hostname: c.Hostname,
+		Owner:    ref.Owner,
+		Repo:     ref.Repo,
+		Path:     ref.Path,
+		Ref:      ref.Ref,
+	}
+
+	meta, err := c.repoMetadata(ctx, ref.Owner, ref.Repo)
+	if err == nil {
+		err = canonicalize(&result, meta.FullName)
+	}
+	if err != nil {
+		result.Err = fmt.Errorf("anonymous fallback: %w", err)
+		return result
 	}
 
 	base := c.anonBase()
@@ -257,12 +331,16 @@ func (c *Client) resolveAnonymous(ctx context.Context, ref ActionFileRequest) Ac
 	// Resolve ref → commit SHA via the commits endpoint.
 	commitURL := fmt.Sprintf("%s/repos/%s/%s/commits/%s",
 		base,
-		url.PathEscape(ref.Owner),
-		url.PathEscape(ref.Repo),
+		url.PathEscape(result.Owner),
+		url.PathEscape(result.Repo),
 		url.PathEscape(ref.Ref),
 	)
 	sha, err := c.anonGetCommitSHA(ctx, commitURL)
 	if err != nil {
+		var missing *RefNotFoundError
+		if errors.As(err, &missing) {
+			missing.Owner, missing.Repo, missing.Ref = ref.Owner, ref.Repo, ref.Ref
+		}
 		result.Err = fmt.Errorf("anonymous fallback: %w", err)
 		return result
 	}
@@ -276,17 +354,41 @@ func (c *Client) resolveAnonymous(ctx context.Context, ref ActionFileRequest) Ac
 		yamlPath = ref.Path + "/action.yaml"
 	}
 
-	content, err := c.anonGetFileContent(ctx, base, ref.Owner, ref.Repo, sha, ymlPath)
+	content, err := c.anonGetFileContent(ctx, base, result.Owner, result.Repo, sha, ymlPath)
 	if err != nil {
+		if code, _ := StatusCode(err); code != http.StatusNotFound {
+			result.Err = err
+			return result
+		}
 		// Try .yaml extension.
-		content, err = c.anonGetFileContent(ctx, base, ref.Owner, ref.Repo, sha, yamlPath)
+		content, err = c.anonGetFileContent(ctx, base, result.Owner, result.Repo, sha, yamlPath)
 		if err != nil {
-			// Not fatal — some actions don't have action.yml (reusable workflows).
+			// Reusable workflows have no action metadata; other failures
+			// must not silently truncate a composite's dependency graph.
+			if code, _ := StatusCode(err); code != http.StatusNotFound {
+				result.Err = err
+			} else if ref.Dockerfile {
+				result.Dockerfile, result.Err = c.anonDockerfile(ctx, base, result.Owner, result.Repo, sha, strings.TrimSuffix(ymlPath, "action.yml"))
+			}
 			return result
 		}
 	}
 	result.ActionYML = content
 	return result
+}
+
+// anonDockerfile reports a Dockerfile or dockerfile in dir.
+func (c *Client) anonDockerfile(ctx context.Context, base, owner, repo, sha, dir string) (bool, error) {
+	for _, name := range []string{"Dockerfile", "dockerfile"} {
+		_, err := c.anonGetFileContent(ctx, base, owner, repo, sha, dir+name)
+		if err == nil {
+			return true, nil
+		}
+		if code, _ := StatusCode(err); code != http.StatusNotFound {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // anonGetCommitSHA fetches the commit SHA for a ref without authentication.
@@ -303,8 +405,11 @@ func (c *Client) anonGetCommitSHA(ctx context.Context, url string) (string, erro
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity {
+		return "", &RefNotFoundError{Err: fmt.Errorf("HTTP %d resolving commit", resp.StatusCode)}
+	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d resolving commit", resp.StatusCode)
+		return "", fmt.Errorf("resolving commit: %w", c.publicErr(&api.HTTPError{StatusCode: resp.StatusCode, RequestURL: req.URL, Headers: resp.Header}))
 	}
 
 	var commit struct {
@@ -344,7 +449,7 @@ func (c *Client) anonGetFileContent(ctx context.Context, base, owner, repo, ref,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, path)
+		return "", c.publicErr(&api.HTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("fetching %s", path), Headers: resp.Header, RequestURL: req.URL})
 	}
 
 	body, err := io.ReadAll(resp.Body)

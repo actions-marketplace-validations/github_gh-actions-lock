@@ -7,21 +7,18 @@ import (
 	"io"
 	"strings"
 
+	"github.com/github/gh-actions-lock/internal/ghapi"
+	"github.com/github/gh-actions-lock/internal/pin"
 	"github.com/github/gh-actions-lock/internal/pipeline/checks"
 )
 
 // skipFindingInJSON reports whether a finding should be omitted from JSON
-// output. Run-only and valid-OK workflows are noise; local-action
-// warnings are informational skips (errors are kept because they mean
-// an already-tracked workflow became ineligible).
+// output. Run-only and valid-OK workflows are noise.
 func skipFindingInJSON(f checks.Finding) bool {
 	if f.Category == checks.RunOnly {
 		return true
 	}
 	if f.Category == checks.Valid && f.Severity == checks.SeverityOK {
-		return true
-	}
-	if f.Category == checks.LocalAction && f.Severity != checks.SeverityError {
 		return true
 	}
 	if f.Category == checks.SelfRepositoryAction {
@@ -30,10 +27,29 @@ func skipFindingInJSON(f checks.Finding) bool {
 	return false
 }
 
+// CountWarnings returns the number of findings --json reports with severity
+// "warning", so --fail-on-warning agrees with what JSON consumers see.
+func CountWarnings(report *checks.Report) int {
+	n := 0
+	for _, f := range report.RepoFindings {
+		if f.Severity == checks.SeverityWarning {
+			n++
+		}
+	}
+	for _, wr := range report.Workflows {
+		for _, f := range wr.Findings {
+			if f.Severity == checks.SeverityWarning && !skipFindingInJSON(f) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 // validJSONField reports whether name is a recognized --json output field.
 func validJSONField(name string) bool {
 	switch name {
-	case "valid", "findings", "workflows", "dependencies":
+	case "valid", "findings", "workflows", "dependencies", "pins":
 		return true
 	default:
 		return false
@@ -52,7 +68,7 @@ func ValidateJSONFields(fieldsCSV string) error {
 	for _, field := range strings.Split(fieldsCSV, ",") {
 		field = strings.TrimSpace(field)
 		if !validJSONField(field) {
-			return fmt.Errorf("unknown JSON field %q (expected valid, findings, workflows, dependencies)", field)
+			return fmt.Errorf("unknown JSON field %q (expected valid, findings, workflows, dependencies, pins)", field)
 		}
 	}
 	return nil
@@ -69,11 +85,15 @@ type Finding struct {
 	Detail      string `json:"detail"`
 	Remediation string `json:"remediation,omitempty"`
 	DocURL      string `json:"doc_url,omitempty"`
+	// Retryable marks a check GitHub didn't answer (an outage or rate
+	// limit): the finding blocks until a re-run gets an answer.
+	Retryable bool `json:"retryable,omitempty"`
 }
 
 // Dependency is the JSON-safe view of a resolved dependency, deduplicated
 // across workflows in the JSON output.
 type Dependency struct {
+	Hostname   string   `json:"hostname,omitempty"`
 	NWO        string   `json:"nwo"`
 	Ref        string   `json:"ref"`
 	SHA        string   `json:"sha"`
@@ -91,6 +111,21 @@ type Workflow struct {
 	Dependencies []Dependency `json:"dependencies,omitempty"`
 }
 
+// Pin is the post-fix outcome for one action from the pin plan.
+type Pin struct {
+	Hostname     string `json:"hostname,omitempty"`
+	NWO          string `json:"nwo"`
+	Ref          string `json:"ref"`
+	SHA          string `json:"sha,omitempty"`
+	Outcome      string `json:"outcome"`
+	NarrowedFrom string `json:"narrowed_from,omitempty"`
+	ObservedSHA  string `json:"observed_sha,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// AllJSONFields selects every --json field.
+const AllJSONFields = "valid,findings,workflows,dependencies,pins"
+
 // findingFromReport converts an checks.Finding to a JSON-safe Finding.
 func findingFromReport(f checks.Finding) Finding {
 	jf := Finding{
@@ -100,7 +135,8 @@ func findingFromReport(f checks.Finding) Finding {
 		Confidence:  string(f.Confidence),
 		Detail:      f.Detail,
 		Remediation: f.Remediation,
-		DocURL:      f.DocURL,
+		DocURL:      f.DocURL(),
+		Retryable:   f.Retryable,
 	}
 	if f.Dependency != nil {
 		jf.Dependency = f.Dependency.Key()
@@ -116,9 +152,16 @@ func findingFromReport(f checks.Finding) Finding {
 // WriteJSON writes the unified JSON output for `check --json`. fieldsCSV is
 // the comma-separated user selection (e.g. "valid,findings,workflows").
 // cliVersion and lockfileVersion are emitted as top-level fields so consumers
-// can pin behavior to a known schema.
-func WriteJSON(w io.Writer, report *checks.Report, valid bool, fieldsCSV, cliVersion, lockfileVersion string) error {
+// can pin behavior to a known schema. record is nil when no fix was planned,
+// which emits an empty pins list.
+func WriteJSON(w io.Writer, report *checks.Report, record *pin.Record, valid bool, fieldsCSV, cliVersion, lockfileVersion, homeHost string) error {
 	fields := strings.Split(fieldsCSV, ",")
+	outputHostname := func(host string) string {
+		if ghapi.IsProxima(homeHost) && host == "github.com" {
+			return host
+		}
+		return ""
+	}
 
 	// Build all data lazily.
 	var allFindings []Finding
@@ -176,6 +219,7 @@ func WriteJSON(w io.Writer, report *checks.Report, valid bool, fieldsCSV, cliVer
 					continue
 				}
 				d := Dependency{
+					Hostname:   outputHostname(inv.Dep.Hostname),
 					NWO:        inv.Dep.NWO,
 					Ref:        inv.Dep.Ref,
 					SHA:        inv.Dep.SHA,
@@ -212,6 +256,7 @@ func WriteJSON(w io.Writer, report *checks.Report, valid bool, fieldsCSV, cliVer
 			}
 			for _, inv := range wr.Inventory {
 				wf.Dependencies = append(wf.Dependencies, Dependency{
+					Hostname:   outputHostname(inv.Dep.Hostname),
 					NWO:        inv.Dep.NWO,
 					Ref:        inv.Dep.Ref,
 					SHA:        inv.Dep.SHA,
@@ -240,12 +285,67 @@ func WriteJSON(w io.Writer, report *checks.Report, valid bool, fieldsCSV, cliVer
 			payload[field] = buildDeps()
 		case "workflows":
 			payload[field] = buildWorkflows()
+		case "pins":
+			payload[field] = pinsFromRecord(record, report)
 		default:
-			return fmt.Errorf("unknown JSON field %q (expected valid, findings, workflows, dependencies)", field)
+			return fmt.Errorf("unknown JSON field %q (expected valid, findings, workflows, dependencies, pins)", field)
 		}
 	}
 
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(payload)
+}
+
+// pinsFromRecord lists one Pin per host/NWO@Ref; the record holds one entry
+// per workflow that uses the action. Host and NWO are case-insensitive, refs
+// are not (see ghapi.ForNWORef).
+//
+// Plan carries a blocked workflow's lock entries forward as Verified so Commit
+// keeps them. A pin used only by blocked workflows was not checked this run,
+// so it is reported as skipped.
+func pinsFromRecord(record *pin.Record, report *checks.Report) []Pin {
+	pins := []Pin{}
+	if record == nil {
+		return pins
+	}
+	blocked := map[string]bool{}
+	if report != nil {
+		for _, wr := range report.Workflows {
+			if wr.SkipCommit || wr.BlockingResolverError {
+				blocked[wr.Path] = true
+			}
+		}
+	}
+	index := map[string]int{}
+	checked := map[string]bool{}
+	for _, e := range record.Entries {
+		key := strings.ToLower(e.Hostname+"/"+e.NWO) + "@" + e.Ref
+		for _, w := range e.Workflows {
+			if !blocked[w] {
+				checked[key] = true
+			}
+		}
+		if _, ok := index[key]; ok {
+			continue
+		}
+		index[key] = len(pins)
+		pins = append(pins, Pin{
+			Hostname:     e.Hostname,
+			NWO:          e.NWO,
+			Ref:          e.Ref,
+			SHA:          e.SHA,
+			Outcome:      e.Resolution.String(),
+			NarrowedFrom: e.AutoFixedRef,
+			ObservedSHA:  e.ObservedSHA,
+			Reason:       e.Reason,
+		})
+	}
+	for key, i := range index {
+		if !checked[key] && pins[i].Outcome == pin.Verified.String() {
+			pins[i].Outcome = pin.Skipped.String()
+			pins[i].Reason = "workflow blocked; lock entry left unchanged"
+		}
+	}
+	return pins
 }

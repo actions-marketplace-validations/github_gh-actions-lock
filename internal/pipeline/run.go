@@ -2,10 +2,11 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
-	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/dep"
+	"github.com/github/gh-actions-lock/internal/ghapi"
 	"github.com/github/gh-actions-lock/internal/lockfile"
 	"github.com/github/gh-actions-lock/internal/pinpool"
 	"github.com/github/gh-actions-lock/internal/pipeline/checks"
@@ -19,7 +20,17 @@ type RunOptions struct {
 	Resolver      *resolve.Resolver
 	Store         *lockfile.State
 	Pool          *pinpool.Pool
-	Rescan        bool // re-verify all pins end-to-end
+	// Relock re-resolves every ref live instead of trusting the lockfile.
+	Relock bool
+	// AcceptMoved accepts recorded pins whose ref no longer vouches for
+	// them; it implies Relock.
+	AcceptMoved bool
+	// Verify also checks that each pin on a mutable ref is still in that
+	// ref's history, at one Compare call per ref that moved.
+	Verify bool
+	// ReadOnly runs never write, so recorded entries are checked even under
+	// Relock.
+	ReadOnly bool
 
 	// Resolver UX hooks — set these for interactive spinner mode.
 	OnResolveProgress func(done, total int)
@@ -29,13 +40,12 @@ type RunOptions struct {
 
 // RunResult bundles the pipeline output.
 type RunResult struct {
-	Report        *checks.Report
-	Valid         bool
-	SkippedRescan int // mutable recorded refs (v4, branches) trusted without a live re-check
+	Report *checks.Report
+	Valid  bool
 }
 
-// Run executes the full diagnostic pipeline: parse → trust-check →
-// resolve → diagnose.
+// Run executes the full diagnostic pipeline: parse → resolve unlocked refs →
+// diagnose → parity-check locked pins.
 func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 	r := opts.Resolver
 	prof := opts.Profile
@@ -44,63 +54,43 @@ func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 	endParse := prof.Phase("  parse workflows")
 	parsed := ParseAll(opts.WorkflowPaths, opts.Store)
 	endParse()
+	keepActionFileNames(r, parsed)
 
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 
-	// Fast path: trust fully-recorded workflows. For partially-recorded
-	// workflows, seed the resolver cache with recorded deps so only
-	// unrecorded refs hit the network.
-	//
-	// Immutable full-semver pins (e.g. v4.2.1) are NOT trusted blindly:
-	// they're routed through live resolution + ancestry so a stale or
-	// unreachable pin is caught on the default path, not just under
-	// --rescan. Mutable recorded refs (v4, v4.2, branches) legitimately
-	// move, so they stay trusted (seeded from the lockfile) until --rescan.
-	skippedRescan := 0
+	// Locked refs are sticky: they resolve from the lockfile, and only refs
+	// without an entry hit the network. Seeded entries carry no action.yml,
+	// so the recursive walk stops at them; their recorded closure is
+	// covered by the parity check below instead.
 	var seedDeps []dep.Dependency
 	recordedKeys := make(map[string]bool)
 	for i := range parsed {
 		// Structural blockers are terminal at diagnose time. Do not perform
 		// unrelated network work for a workflow the planner must reject.
-		if len(parsed[i].LocalPaths) > 0 ||
-			len(parsed[i].SelfRepositoryRefErrs) > 0 ||
+		if len(parsed[i].SelfRepositoryRefErrs) > 0 ||
 			len(parsed[i].SelfRepositoryResolutionErrs) > 0 {
 			parsed[i].Resolved = true
 			continue
 		}
-		if opts.Rescan {
+		if opts.Relock {
 			continue
 		}
-		plan := planFastPath(parsed[i])
-		// Mutable recorded refs are trusted without a live re-check
-		// (surfaced in the summary so the operator can --rescan them).
-		skippedRescan += len(plan.mutableRefs)
-		if plan.resolved {
+		if len(parsed[i].Refs) == 0 || parsed[i].IsFullyRecorded() {
 			parsed[i].Resolved = true
 			continue
 		}
-		// Seed only the mutable recorded deps so they resolve from
-		// the lockfile (trusted); immutable and unrecorded refs are
-		// left to resolve live from the network.
-		rd := parsed[i].RecordedDeps(plan.mutableRefs)
-		seedDeps = append(seedDeps, rd...)
-		for _, rr := range plan.mutableRefs {
+		recorded, _ := parsed[i].PartitionRefs()
+		for _, d := range parsed[i].RecordedDeps(recorded) {
+			if lockfile.Seedable(d) {
+				seedDeps = append(seedDeps, d)
+			}
+		}
+		for _, rr := range recorded {
 			recordedKeys[strings.ToLower(rr.Owner+"/"+rr.Repo)+"@"+rr.Ref] = true
 		}
 	}
-
-	// Seed the resolver cache with lockfile entries for recorded deps
-	// in partially-recorded workflows. This makes the pipeline
-	// self-sufficient: diagnoseOneParsed re-resolves ALL refs per
-	// workflow, and seeded entries become free cache hits.
-	//
-	// Trust boundary: seeded entries have no actionYML, so the BFS in
-	// ResolveAllRecursive won't discover new transitive deps through
-	// them. This is intentional — the same trust model as
-	// IsFullyRecorded, which skips resolution entirely. If the
-	// lockfile's transitive closure is incomplete, --rescan detects it.
 	if r != nil && len(seedDeps) > 0 {
 		r.SeedFromLockfile(dep.Dedup(seedDeps))
 	}
@@ -113,21 +103,28 @@ func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 		}
 	}
 	refs, _ := CollectUnrecordedResolvable(unresolved, recordedKeys)
+	var resolved []dep.Dependency
+	var parents map[string][]string
 
 	// Phase 2: Resolve.
-	if r == nil {
-		// No resolver means no network resolution.
-		// Diagnose will still flag structural issues (not-pinned, etc.).
-	} else {
-		// Wire resolver progress hook.
+	if r != nil {
 		if opts.OnResolveProgress != nil {
 			r.OnResolveProgress = opts.OnResolveProgress
 		}
 
 		if len(refs) > 0 {
 			endResolve := prof.Phase("  resolve refs")
-			_, _, _ = r.ResolveAllRecursive(ctx, refs)
+			var err error
+			resolved, parents, err = r.ResolveAllRecursive(ctx, refs)
 			endResolve()
+			if cerr := ghapi.ConfigError(err); cerr != nil {
+				return nil, cerr
+			}
+			// Behind the proxy a pin that can't be resolved for a transient
+			// reason is a retry, not a not-pinned finding.
+			if err != nil && ghapi.DependabotProxy() && ghapi.IsTransient(err) {
+				return nil, fmt.Errorf("could not resolve actions: %w", err)
+			}
 		}
 
 		if ctx.Err() != nil {
@@ -138,58 +135,29 @@ func Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
 		r.OnResolveProgress = nil
 	}
 
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-
 	// Phase 3: Diagnose.
 	endDiag := prof.Phase("  diagnose (parallel)")
 	report := DiagnoseParsed(ctx, parsed, r, opts.Store, opts.Pool)
 	endDiag()
-	valid := report.IsValid()
 
-	return &RunResult{
-		Report:        report,
-		Valid:         valid,
-		SkippedRescan: skippedRescan,
-	}, nil
-}
-
-// fastPathPlan describes how the pre-resolution fast path treats one
-// recorded workflow.
-type fastPathPlan struct {
-	// resolved is true when the workflow needs no live resolution: it has
-	// no refs, is a local-path action, or every recorded ref is a trusted
-	// mutable pin.
-	resolved bool
-	// mutableRefs are recorded refs (v4, v4.2, branches) trusted from the
-	// lockfile without a live re-check.
-	mutableRefs []parserlock.ActionRef
-}
-
-// planFastPath decides, without touching the network, whether a parsed
-// workflow can skip live resolution and which of its recorded refs are
-// trusted mutable pins. Immutable full-semver pins (v4.2.1) are never
-// trusted blindly: their presence forces live resolution so a stale or
-// unreachable pin is caught on the default path, not just under --rescan.
-func planFastPath(pw checks.ParsedWorkflow) fastPathPlan {
-	// Local-path workflows are handled at diagnose time; don't waste
-	// network calls resolving their refs.
-	if len(pw.LocalPaths) > 0 {
-		return fastPathPlan{resolved: true}
-	}
-	recorded, unrecorded := pw.PartitionRefs()
-
-	var mutable []parserlock.ActionRef
-	immutableCount := 0
-	for _, rr := range recorded {
-		if checks.IsImmutableRef(rr.Ref) {
-			immutableCount++
-		} else {
-			mutable = append(mutable, rr)
+	// Phase 4: Parity.
+	if r != nil {
+		mode := parityMode{verify: opts.Verify, relock: opts.Relock, acceptMoved: opts.AcceptMoved, readOnly: opts.ReadOnly}
+		endParity := prof.Phase("  parity check")
+		err := checkParity(ctx, r, parsed, opts.Store, report, recordedKeys, resolved, parents, mode)
+		endParity()
+		// A cancelled request surfaces as an inconclusive lookup; report the
+		// cancellation, not the failure it caused.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	resolved := len(pw.Refs) == 0 || (len(unrecorded) == 0 && immutableCount == 0)
-	return fastPathPlan{resolved: resolved, mutableRefs: mutable}
+	if r != nil {
+		report.RetriedFor = r.GHClient().RetriedFor()
+	}
+	return &RunResult{Report: report, Valid: report.IsValid()}, nil
 }

@@ -1,102 +1,141 @@
 # gh-actions-lock
 
-Lock your workflow dependencies.
+A [GitHub CLI](https://cli.github.com/) extension that pins every direct and transitive action your workflows use to a verified commit, recorded in `.github/workflows/actions.lock`.
 
-> [!WARNING]
-> **Technical Preview.** gh-actions-lock is pre-1.0 and under active development. The
-> lockfile format, command flags, and behavior may change without notice between
-> releases. Use it, file issues, and expect rough edges.
+## Install
 
-## Background
-
-gh-actions-lock is part of GitHub's Workflow Dependency Pinning effort. It gives repositories a lockfile that pins every workflow dependency to a verified commit, so what runs on the runner is exactly what you locked. Development is ongoing and behavior may still change.
-
-Contributions are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md) to get started.
-
-## Requirements
-
-Requires the [`gh` CLI](https://cli.github.com/). Install it first, then install the extension:
+Requires an authenticated `gh`. github.com and GitHub Enterprise Cloud with data residency (`*.ghe.com`) are supported; GitHub Enterprise Server is not.
 
 ```bash
 gh extension install github/gh-actions-lock
 ```
 
-## Usage
-
-Scan every workflow under `.github/workflows/` directory, pin each resolvable action to a SHA, and update the lockfile:
+To teach your AI coding agent the CLI:
 
 ```bash
-gh actions-lock
+gh skill install github/gh-actions-lock
 ```
 
-After the initial run to onboard workflows, you will need to run `gh actions-lock` when:
-- A new workflow is created that has `uses` dependencies.
-- An existing workflow adds or removes `uses` dependencies.
-
-A full-directory run (`gh actions-lock` with no path arguments) also prunes lockfile entries for workflows that have been deleted from `.github/workflows/`, dropping any dependencies left orphaned by the removal. Scoped runs that name specific workflows never prune out-of-scope entries.
-
-Pins to branches or partial versions (e.g. `main`, `v4`) are trusted from the
-lockfile and not re-resolved on a normal run. To bump them to the current
-upstream commit, run:
+On GHE.com, `gh` looks the shorthand up on your tenant, so install from the full URL instead:
 
 ```bash
-gh actions-lock --relock
+gh extension install https://github.com/github/gh-actions-lock
+gh skill install https://github.com/github/gh-actions-lock
 ```
 
-`--relock` re-resolves refs that have legitimately moved and rewrites the
-lockfile to the new SHA. Suspicious pins whose recorded commit is no longer
-reachable upstream are left as errors — use `--accept-moved` to re-resolve
-those as well.
+To upgrade to the latest release:
 
-### Self repository actions (`$/…`)
+```bash
+gh extension upgrade actions-lock
+```
 
-`uses: $/…` references an action or reusable workflow in the **same repository** as
-the defining file, resolved at the **running commit**. Because it always resolves to
-that repository's running SHA it is **inherently pinned** — no lockfile entry is
-required, and it is valid anywhere a relative `./…` reference is:
+## Quickstart
+
+From the repository checkout:
+
+```bash
+gh actions-lock            # onboard or fix: pin every resolvable action and write actions.lock
+git add .github/workflows/ # check into source
+```
+
+Rerun `gh actions-lock` after adding a workflow or changing any `uses:`.
+
+Make sure you don't check in a corrupt lockfile. Add a workflow that runs the [verify action](verify/README.md) on every pull request, then run `gh actions-lock` once so that workflow is locked too:
 
 ```yaml
-steps:
-  - uses: $/actions/my-action          # same-repo action, inherently pinned
+name: verify-lockfile
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
 jobs:
-  call:
-    uses: $/.github/workflows/reusable.yml  # same-repo reusable workflow
+  verify:
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/vX.Y.Z
 ```
 
-A trailing `@ref` (e.g. `$/actions/my-action@v1`) is rejected — the ref is always
-the running commit.
+Replace `verify/vX.Y.Z` with the [latest `verify/v*` tag](https://github.com/github/gh-actions-lock/tags). Dependabot's `github-actions` updates bump it with each CLI release.
 
-Same-repo `./…` composite action references are automatically converted to `$/…`
-on fix runs. This rewrites `./…` steps both in your workflows and in your in-repo
-composite action definitions (`action.yml`). Only `./…` paths that resolve to an
-in-repo action file are rewritten. To leave `./…` refs untouched, opt out with
-`--no-migrate-local-actions`:
+The job's `GITHUB_TOKEN` can only read the repository the workflow runs in, so `--verify` fails on private or internal actions from other repositories even when the runner is allowed to use them. Pass a GitHub App installation token with read access to those repositories as the action's `token` input; see [Private and internal actions](verify/README.md#private-and-internal-actions).
 
-```bash
-gh actions-lock --no-migrate-local-actions
+Without such a token, or on GHE.com without a github.com token, set `args: --verify-local` for an offline check. It catches a lockfile that's out of sync with the workflows, but not a tag that moved upstream or a locked commit that no longer exists; see [Offline check](verify/README.md#offline-check).
+
+### GitHub Enterprise Cloud with data residency
+
+Run `gh auth login --hostname TENANT.ghe.com`, then run `gh actions-lock` from the tenant repository checkout. The host comes from the repository remote; you don't need `--hostname` or an exported token.
+
+Actions that aren't on the tenant, such as `actions/checkout`, are read from public github.com repositories. Those lookups never use the tenant token, `GH_TOKEN` or `GITHUB_TOKEN`. They use, in order:
+
+1. `GH_ACTIONS_LOCK_GITHUB_COM_TOKEN`, a github.com token used only for these lookups.
+2. Your `gh auth login --hostname github.com` login.
+3. Otherwise they're anonymous and share GitHub's limit of 60 requests an hour per IP address, which a shared proxy or runner pool can exhaust quickly.
+
+In GitHub Actions on GHE.com, the job's `GITHUB_TOKEN` is issued by your tenant, so github.com doesn't accept it. Create a [fine-grained personal access token](https://docs.github.com/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token) on github.com with public repository access only and no permissions, save it as a secret on the tenant, and pass it in:
+
+```yaml
+- uses: github/gh-actions-lock@verify/vX.Y.Z
+  env:
+    GH_ACTIONS_LOCK_GITHUB_COM_TOKEN: ${{ secrets.ACTIONS_LOCK_GITHUB_COM_TOKEN }}
 ```
 
-## How it works
+Or, running the CLI directly:
 
-A repo gets a lockfile (located at [`.github/workflows/actions.lock`](https://github.com/github/gh-actions-lock/blob/main/.github/workflows/actions.lock)) and workflows are onboarded to the lockfile on a per-workflow basis. 
+```yaml
+- run: gh actions-lock --verify
+  env:
+    GH_TOKEN: ${{ github.token }}
+    GH_ACTIONS_LOCK_GITHUB_COM_TOKEN: ${{ secrets.ACTIONS_LOCK_GITHUB_COM_TOKEN }}
+```
 
-Workflows that are onboarded to the lockfile enforce that all dependencies are present in the lockfile and guarantees that the locked commit for an Action is what's executed on the runner. Lockfiles are also verified for forgeries. The sha must exist in the refs it's stated to exist in. Repository identity is recorded and redirects and mismatches are blocked at runtime. 
+## Modes
 
-Finally, locked actions must have a branch that the commit being locked exists within. This is to make impostor commit style attacks harder.
+| Command | Writes | Network | Use for |
+|---|---|---|---|
+| `gh actions-lock` | yes | yes | Onboarding and fixing the lockfile |
+| `gh actions-lock --relock` | yes | yes | Advancing moved refs (`main`, `v4`) to current upstream commits |
+| `gh actions-lock --verify` | no | yes | CI: the same checks as a fix run |
+| `gh actions-lock --verify-local` | no | no | Pre-commit, or CI without a token: every `uses:` has a lockfile entry (coverage only, not provenance) |
+| `gh actions-lock --no-fix` | no | yes | Read-only report |
+
+Other flags:
+
+- `<workflow-path>...` scopes a run to specific workflows. Only a full-directory run prunes entries for deleted workflows. An action file (`action.yml` or `action.yaml`) isn't accepted: composite actions can't carry their own lockfile yet, so lock the workflows that call it.
+- `--json [fields]` prints machine-readable output to stdout.
+- `--accept-moved` accepts pins whose locked commit is no longer upstream. Check why it moved first; never use it in automation.
+- `--no-narrow` keeps partial versions (`v4`) as written instead of narrowing to a full tag.
+- `--fail-on-warning` makes `--verify`, `--verify-local` and `--no-fix` exit `1` when any warning is reported.
+
+`gh actions-lock --help` is authoritative.
 
 ## Limitations
 
-There are currently eligibility limitations for workflows that can be onboarded to lockfiles:
-- Workflows in the lockfile cannot use local-path actions, these will be skipped for onboarding. This is also a short-term gap.
+- Reusable workflows called at `jobs.<id>.uses` from another repository are not locked ([#179](https://github.com/github/gh-actions-lock/issues/179)).
+- Local `./…` actions are never followed or locked, so one that uses remote actions is a blocking error until you pass `--migrate-local-actions` (rewrites same-repo `./…` in workflows to `$/…`) or `--ignore-local-actions`. Action files are never edited, so change a `./…` inside a same-repo action to `$/…` yourself.
+- A full commit SHA in a same-repo `$/…` action is never rewritten to a tag, since other repositories that use that action don't have your lockfile. It's locked under the SHA in every workflow that reaches it ([#264](https://github.com/github/gh-actions-lock/issues/264)).
+- Container images are not locked, and any image without an `@sha256:` digest, including one chosen by a `${{ }}` expression, is a warning ([#236](https://github.com/github/gh-actions-lock/issues/236)).
+- `--verify-local` is an offline coverage check that doesn't verify provenance; `--verify` checks provenance before merge, and the runner checks it again at job start.
+- A lockfile change that moves a floating ref (`v4`, `main`) back to an older commit in its history isn't detected, so review lockfile diffs or pin exact tags.
 
-## License
+## Learn more
 
-This project is licensed under the terms of the MIT open source license. See [LICENSE](./LICENSE) for the full terms.
+- [Workflow dependency lockfiles](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles)
+- [Lock workflow dependencies](https://docs.github.com/en/actions/how-tos/secure-your-work/lock-workflow-dependencies)
+- [Enforce workflow lockfiles](https://docs.github.com/en/actions/how-tos/administer/enforce-workflow-lockfiles)
+- [Troubleshooting](docs/troubleshooting.md)
 
-## Maintainers
+## Contributing
 
-gh-actions-lock is maintained by @github/actions-dispatch-reviewers. See [CODEOWNERS](./CODEOWNERS).
+See [CONTRIBUTING.md](./CONTRIBUTING.md)
 
 ## Support
 
-Support is best-effort and community-based. Please file bugs and feature requests as [GitHub issues](https://github.com/github/gh-actions-lock/issues). See [SUPPORT.md](./SUPPORT.md) for details.
+See [SUPPORT.md](./SUPPORT.md).
+
+## License
+Licensed under [MIT](./LICENSE).

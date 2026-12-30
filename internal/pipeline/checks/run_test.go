@@ -2,10 +2,13 @@ package checks
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/cli/go-gh/v2/pkg/api"
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/resolve"
 )
@@ -24,6 +27,7 @@ type stubCheckResolver struct {
 	refs            map[stubRefKey]string                      // resolved ref → sha; absence = unknown
 	ancestry        map[stubAncestryKey]resolve.AncestryStatus // (cand, head) ancestry decision
 	ancestryDetails map[stubAncestryKey]string                 // optional per-key detail string; absence = ""
+	ancestryErrs    map[stubAncestryKey]error                  // optional per-key API error behind the decision
 	tagObjects      map[stubTagObjectKey]string                // sha → peeled commit
 }
 
@@ -35,16 +39,16 @@ func (s *stubCheckResolver) ResolveRef(owner, repo, ref string) (string, bool) {
 	return sha, ok
 }
 
-func (s *stubCheckResolver) CheckAncestry(_ context.Context, owner, repo, cand, head string) (resolve.AncestryStatus, string) {
+func (s *stubCheckResolver) CheckAncestry(_ context.Context, owner, repo, cand, head string) (resolve.AncestryStatus, string, error) {
 	if s == nil {
-		return resolve.AncestryUnknown, ""
+		return resolve.AncestryUnknown, "", nil
 	}
 	key := stubAncestryKey{owner, repo, cand, head}
 	v, ok := s.ancestry[key]
 	if !ok {
-		return resolve.AncestryUnknown, s.ancestryDetails[key]
+		return resolve.AncestryUnknown, s.ancestryDetails[key], s.ancestryErrs[key]
 	}
-	return v, s.ancestryDetails[key]
+	return v, s.ancestryDetails[key], s.ancestryErrs[key]
 }
 
 func (s *stubCheckResolver) PeelTagObject(_ context.Context, owner, repo, sha string) (string, bool) {
@@ -158,12 +162,61 @@ func TestRunChecks(t *testing.T) {
 			},
 		},
 		{
-			name: "sha-as-ref: workflow ref is a bare SHA",
+			// checkNewLockfile records each key's own ref, here the SHA.
+			name: "not-pinned: bare SHA whose entry records the SHA as its ref",
 			lockfile: map[string][]string{
 				wfPath: {checkPinKey("actions", "checkout", shaCheckoutV4, shaCheckoutV4)},
 			},
 			workflowRefs:   []parserlock.ActionRef{checkRef("actions", "checkout", shaCheckoutV4)},
-			wantCategories: []Category{ShaAsRef},
+			noResolver:     true,
+			wantCategories: []Category{NotPinned, ShaAsRef},
+			extra: func(t *testing.T, got []Finding) {
+				for _, f := range got {
+					if f.Category != NotPinned {
+						continue
+					}
+					if f.Severity != SeverityError || !f.IsRemediableNotPinned() {
+						t.Fatalf("expected a remediable error, got %#v", f)
+					}
+					if f.Dependency == nil || f.Dependency.SHA != shaCheckoutV4 {
+						t.Fatalf("expected the locked dependency, got %#v", f.Dependency)
+					}
+					if !strings.Contains(f.Detail, "actions/checkout@"+shaCheckoutV4+" records ref "+shaCheckoutV4[:12]+", a commit SHA") {
+						t.Fatalf("detail does not name the entry: %q", f.Detail)
+					}
+					if f.Remediation != "run `gh actions-lock` to record the tag or branch this commit came from" {
+						t.Fatalf("remediation: %q", f.Remediation)
+					}
+				}
+			},
+		},
+		{
+			name:           "not-pinned: unlocked bare SHA blocks",
+			lockfile:       map[string][]string{},
+			workflowRefs:   []parserlock.ActionRef{checkRef("actions", "checkout", shaImpostor)},
+			wantCategories: []Category{NotPinned, ShaAsRef},
+		},
+		{
+			name: "not-pinned: unlocked bare SHA blocks even when the repo is pinned at another ref",
+			lockfile: map[string][]string{
+				wfPath: {checkPinKey("actions", "checkout", "v4", shaCheckoutV4)},
+			},
+			workflowRefs: []parserlock.ActionRef{
+				checkRef("actions", "checkout", "v4"),
+				checkRef("actions", "checkout", shaImpostor),
+			},
+			noResolver:     true,
+			wantCategories: []Category{NotPinned, ShaAsRef},
+		},
+		{
+			// The backend looks the use up by its SHA key, not the tag's.
+			name: "not-pinned + stale: bare SHA locked only under its tag blocks",
+			lockfile: map[string][]string{
+				wfPath: {checkPinKey("actions", "checkout", "v4", shaCheckoutV4)},
+			},
+			workflowRefs:   []parserlock.ActionRef{checkRef("actions", "checkout", shaCheckoutV4)},
+			noResolver:     true,
+			wantCategories: []Category{NotPinned, ShaAsRef, Stale},
 		},
 		{
 			name: "ref-changed + stale: lockfile pins v4, workflow uses v3",
@@ -191,6 +244,11 @@ func TestRunChecks(t *testing.T) {
 			},
 			workflowRefs:   nil,
 			wantCategories: []Category{Stale},
+			extra: func(t *testing.T, got []Finding) {
+				if got[0].Severity != SeverityError {
+					t.Fatalf("expected error severity, got %s", got[0].Severity)
+				}
+			},
 		},
 		{
 			name: "no findings: pinned and current with reachable sha",
@@ -253,6 +311,9 @@ func TestRunChecks(t *testing.T) {
 						}
 						if f.Dependency == nil || f.Dependency.SHA != shaImpostor {
 							t.Fatalf("Dependency.SHA: want pinned %s, got %#v", shaImpostor, f.Dependency)
+						}
+						if f.Remediation != AcceptMovedRemediation {
+							t.Fatalf("Remediation: got %q, want the --accept-moved step --relock refuses to take", f.Remediation)
 						}
 					}
 				}
@@ -346,8 +407,43 @@ func TestRunChecks(t *testing.T) {
 				if got[0].Confidence != ConfidenceMedium {
 					t.Errorf("Confidence: got %q, want %q (AncestryUnknown is the rate-limit fallback path)", got[0].Confidence, ConfidenceMedium)
 				}
-				if got[0].Severity != SeverityWarning {
-					t.Errorf("Severity: got %q, want %q (inconclusive findings stay warnings)", got[0].Severity, SeverityWarning)
+				if got[0].Severity != SeverityError {
+					t.Errorf("Severity: got %q, want %q (an unverified pin blocks)", got[0].Severity, SeverityError)
+				}
+				if !got[0].Retryable {
+					t.Error("Retryable: want true")
+				}
+				if got[0].Remediation != "couldn't verify; re-run this check once the GitHub API is reachable" {
+					t.Errorf("Remediation: got %q", got[0].Remediation)
+				}
+			},
+		},
+		{
+			// A refused comparison is an answer, not an outage: the move
+			// stays unproven, but re-running won't change it.
+			name: "refused ancestry check is not retryable",
+			lockfile: map[string][]string{
+				wfPath: {checkPinKey("actions", "checkout", "v4", shaCheckoutV3)},
+			},
+			workflowRefs: []parserlock.ActionRef{checkRef("actions", "checkout", "v4")},
+			resolver: &stubCheckResolver{
+				refs: map[stubRefKey]string{
+					{"actions", "checkout", "v4"}: shaCheckoutV4,
+				},
+				ancestry: map[stubAncestryKey]resolve.AncestryStatus{
+					{"actions", "checkout", shaCheckoutV3, shaCheckoutV4}: resolve.AncestryNotAncestor,
+				},
+				ancestryErrs: map[stubAncestryKey]error{
+					{"actions", "checkout", shaCheckoutV3, shaCheckoutV4}: &api.HTTPError{RequestURL: &url.URL{}, StatusCode: http.StatusForbidden},
+				},
+			},
+			wantCategories: []Category{RepoUnavailable},
+			extra: func(t *testing.T, got []Finding) {
+				if got[0].Severity != SeverityError {
+					t.Errorf("Severity: got %q, want error", got[0].Severity)
+				}
+				if got[0].Retryable {
+					t.Error("Retryable: want false for a 403")
 				}
 			},
 		},
@@ -569,6 +665,22 @@ func TestRunChecks(t *testing.T) {
 	}
 }
 
+func TestRunChecks_SHAUseLockedUnderItsOwnKey(t *testing.T) {
+	const wfPath = ".github/workflows/ci.yml"
+	key := "actions/checkout@" + shaCheckoutV4
+	lf := checkNewLockfile(
+		map[string][]string{wfPath: {key}},
+		map[string]parserlock.Action{key: {Ref: "v4", Commit: "sha1-" + shaCheckoutV4}},
+	)
+	pw := checkParsedWF(wfPath, checkRef("actions", "checkout", strings.ToUpper(shaCheckoutV4)))
+
+	got := RunChecks(context.Background(), pw, lf, nil)
+
+	if cats := findingCategories(got); len(cats) != 1 || cats[0] != string(ShaAsRef) {
+		t.Fatalf("an upper-case SHA use must match its lower-case key: got %v", cats)
+	}
+}
+
 // TestRunChecks_AllFindingsCarryConfidence is the fail-fast guard the
 // confidence-axis card requires: every finding emitted by any check
 // path must carry a non-empty Confidence. A zero value here would mean
@@ -604,5 +716,54 @@ func TestRunChecks_AllFindingsCarryConfidence(t *testing.T) {
 		if f.Confidence == "" {
 			t.Errorf("finding[%d] category=%s has empty Confidence — every construction site must set it", i, f.Category)
 		}
+	}
+}
+
+// TestRunChecks_SelfActionSHAPinIsNotShaAsRef: pinning keeps a SHA a `$/…`
+// action pins (#264), so suggesting a tag instead would be wrong.
+func TestRunChecks_SelfActionSHAPinIsNotShaAsRef(t *testing.T) {
+	const wfPath = ".github/workflows/ci.yml"
+	lf := checkNewLockfile(map[string][]string{wfPath: {}})
+	pw := checkParsedWF(wfPath, checkRef("actions", "checkout", shaCheckoutV4))
+	pw.RewriteRefs = []parserlock.ActionRef{}
+	got := RunChecks(context.Background(), pw, lf, nil)
+	if cats := findingCategories(got); strings.Join(cats, ",") != string(NotPinned) {
+		t.Fatalf("categories: got %v, want [%s]", cats, NotPinned)
+	}
+}
+
+// TestRunChecks_UntrackedWorkflow: enforcement requires every workflow to be
+// listed, so a workflow with no uses: still needs an entry.
+func TestRunChecks_UntrackedWorkflow(t *testing.T) {
+	lf := checkNewLockfile(map[string][]string{
+		".github/workflows/empty.yml": {},
+	})
+	for _, tc := range []struct {
+		name string
+		pw   ParsedWorkflow
+		want []string
+	}{
+		{name: "tracked empty workflow", pw: checkParsedWF(".github/workflows/empty.yml")},
+		{name: "untracked empty workflow", pw: checkParsedWF(".github/workflows/new.yml"), want: []string{string(NotPinned)}},
+		{
+			name: "untracked workflow with refs reports per ref",
+			pw:   checkParsedWF(".github/workflows/new.yml", checkRef("actions", "checkout", "v4")),
+			want: []string{string(NotPinned)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RunChecks(context.Background(), tc.pw, lf, nil)
+			if cats := findingCategories(got); strings.Join(cats, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("categories: got %v, want %v", cats, tc.want)
+			}
+			for _, f := range got {
+				if f.Severity != SeverityError || !f.IsRemediableNotPinned() {
+					t.Errorf("want remediable error, got %+v", f)
+				}
+				if (f.ActionRef != nil) != (len(tc.pw.Refs) > 0) {
+					t.Errorf("ActionRef: got %v, want per-ref only when the workflow has refs", f.ActionRef)
+				}
+			}
+		})
 	}
 }

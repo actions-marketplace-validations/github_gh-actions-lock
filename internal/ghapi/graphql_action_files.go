@@ -1,11 +1,11 @@
 package ghapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/cli/go-gh/v2/pkg/api"
@@ -18,6 +18,9 @@ type ActionFileRequest struct {
 	Repo  string
 	Path  string // sub-action path within the repo, may be empty
 	Ref   string // tag, branch, or SHA
+	// Dockerfile also looks for the Dockerfile the runner falls back to
+	// when there is no action.yml or action.yaml.
+	Dockerfile bool
 }
 
 // NWO returns "Owner/Repo".
@@ -26,14 +29,21 @@ func (r ActionFileRequest) NWO() string { return r.Owner + "/" + r.Repo }
 // ActionFileResult holds the resolved commit OID and action.yml content
 // for one ActionFileRequest. Err is non-nil when this specific ref could
 // not be resolved (e.g. not found, SSO required).
+//
+// Owner and Repo are the repository's canonical name. OriginalNWO is set
+// when the request followed a rename or transfer redirect.
 type ActionFileResult struct {
-	Owner     string
-	Repo      string
-	Path      string
-	Ref       string
-	CommitOID string
-	ActionYML string
-	Err       error
+	Hostname    string
+	Owner       string
+	Repo        string
+	OriginalNWO string
+	Path        string
+	Ref         string
+	CommitOID   string
+	ActionYML   string
+	// Dockerfile reports a Dockerfile at Path, when the request asked.
+	Dockerfile bool
+	Err        error
 }
 
 // repoResponse is the raw GraphQL response shape for a single repository alias.
@@ -51,6 +61,8 @@ type repoResponse struct {
 				Text string `json:"text"`
 			} `json:"object"`
 		} `json:"fileYaml"`
+		Dockerfile      *struct{} `json:"dockerfile"`
+		DockerfileLower *struct{} `json:"dockerfileLower"`
 	} `json:"object"`
 }
 
@@ -59,14 +71,36 @@ type repoResponse struct {
 // Results are returned in the same order as inputs; per-ref failures are
 // recorded in each result's Err field rather than aborting the batch.
 //
-// If the whole query is rejected — transport failure, query cost/complexity,
-// or a secondary rate limit — the batch is split in half and each half
+// If GraphQL rejects the whole query — query cost/complexity, or an
+// unattributed SAML block — the batch is split in half and each half
 // retried, recursively down to a single ref, so a few oversized or bad refs
-// can't fail their batch-mates. Splitting is skipped once ctx is canceled so a
-// canceled scan doesn't fan out into a flurry of doomed retries.
+// can't fail their batch-mates. An outage or rate limit is never split: it
+// rejects every half the same way, and the transport already retried it.
+// Splitting is skipped once ctx is canceled so a canceled scan doesn't fan
+// out into a flurry of doomed retries.
 func (c *Client) ResolveActionFiles(ctx context.Context, refs []ActionFileRequest) []ActionFileResult {
 	if len(refs) == 0 {
 		return nil
+	}
+	if c.local != nil {
+		results := make([]ActionFileResult, len(refs))
+		groups := make(map[*Client][]ActionFileRequest)
+		indices := make(map[*Client][]int)
+		for i, ref := range refs {
+			client, err := c.ForRepo(ctx, ref.Owner, ref.Repo)
+			if err != nil {
+				results[i] = ActionFileResult{Owner: ref.Owner, Repo: ref.Repo, Path: ref.Path, Ref: ref.Ref, Err: err}
+				continue
+			}
+			groups[client] = append(groups[client], ref)
+			indices[client] = append(indices[client], i)
+		}
+		for client, batch := range groups {
+			for j, result := range client.ResolveActionFiles(ctx, batch) {
+				results[indices[client][j]] = result
+			}
+		}
+		return results
 	}
 	if c.restOnly {
 		results := make([]ActionFileResult, len(refs))
@@ -76,8 +110,7 @@ func (c *Client) ResolveActionFiles(ctx context.Context, refs []ActionFileReques
 		return results
 	}
 	results, batchErr := c.resolveActionFilesOnce(ctx, refs)
-	code, _ := StatusCode(batchErr)
-	if batchErr == nil || len(refs) == 1 || ctx.Err() != nil || code == http.StatusUnauthorized {
+	if !splittable(batchErr) || len(refs) == 1 || ctx.Err() != nil {
 		return c.retryWithAnonymous(ctx, refs, results)
 	}
 	mid := len(refs) / 2
@@ -107,6 +140,7 @@ func (c *Client) retryWithAnonymous(ctx context.Context, refs []ActionFileReques
 			continue
 		}
 		if !c.repoFallbackEligible(ctx, refs[i].Owner, refs[i].Repo, r.Err) {
+			results[i].Err = c.ssoErr(refs[i].Owner, r.Err)
 			continue
 		}
 		results[i] = c.resolveAnonymous(ctx, refs[i])
@@ -122,12 +156,12 @@ func (c *Client) resolveActionFilesOnce(ctx context.Context, refs []ActionFileRe
 	query, vars, aliasMap := buildActionFileQuery(refs)
 
 	var data map[string]json.RawMessage
-	err := c.graphql.DoWithContext(profile.WithGraphQLLabel(ctx, "resolve"), query, vars, &data)
+	err := c.graphql.DoWithContext(profile.WithGraphQLLabel(ctx, cmp.Or(profile.GraphQLLabel(ctx), "resolve")), query, vars, &data)
 	var gqlErr *api.GraphQLError
 	if err != nil {
 		if !errors.As(err, &gqlErr) {
-			// Total transport failure — every result gets the error, and the
-			// batch-level signal tells the caller to split and retry.
+			// Transport or HTTP failure: every result gets the error. The
+			// caller doesn't split it (see splittable).
 			results := make([]ActionFileResult, len(refs))
 			for i, r := range refs {
 				results[i] = ActionFileResult{
@@ -141,6 +175,14 @@ func (c *Client) resolveActionFilesOnce(ctx context.Context, refs []ActionFileRe
 
 	results := parseActionFileResponse(data, refs, aliasMap, gqlErr, c.Hostname)
 	return results, batchLevelGraphQLErr(gqlErr)
+}
+
+// splittable reports whether splitting a batch rejected with err could
+// recover some of its refs. Only a query-level GraphQL error can; an outage
+// or rate limit rejects every half the same way.
+func splittable(err error) bool {
+	var gqlErr *api.GraphQLError
+	return errors.As(err, &gqlErr) && !graphQLRateLimited(err)
 }
 
 // batchLevelGraphQLErr returns a non-nil error when gqlErr carries a
@@ -210,6 +252,13 @@ func buildActionFileQuery(refs []ActionFileRequest) (string, map[string]any, map
 		body.WriteString(" ... on Commit { oid")
 		fmt.Fprintf(&body, " file: file(path: $%s) { object { ... on Blob { text } } }", ymlVar)
 		fmt.Fprintf(&body, " fileYaml: file(path: $%s) { object { ... on Blob { text } } }", yamlVar)
+		if ref.Dockerfile {
+			dir := strings.TrimSuffix(ymlPath, "action.yml")
+			vars[fmt.Sprintf("docker%d", i)] = dir + "Dockerfile"
+			vars[fmt.Sprintf("dockerLower%d", i)] = dir + "dockerfile"
+			fmt.Fprintf(&decl, ", $docker%d: String!, $dockerLower%d: String!", i, i)
+			fmt.Fprintf(&body, " dockerfile: file(path: $docker%d) { oid } dockerfileLower: file(path: $dockerLower%d) { oid }", i, i)
+		}
 		body.WriteString(" }")
 		body.WriteString(" }")
 		body.WriteString(" }")
@@ -222,7 +271,7 @@ func buildActionFileQuery(refs []ActionFileRequest) (string, map[string]any, map
 func parseActionFileResponse(data map[string]json.RawMessage, refs []ActionFileRequest, aliasMap map[string]int, gqlErr *api.GraphQLError, hostname string) []ActionFileResult {
 	results := make([]ActionFileResult, len(refs))
 	for i, r := range refs {
-		results[i] = ActionFileResult{Owner: r.Owner, Repo: r.Repo, Path: r.Path, Ref: r.Ref}
+		results[i] = ActionFileResult{Hostname: hostname, Owner: r.Owner, Repo: r.Repo, Path: r.Path, Ref: r.Ref}
 	}
 
 	samlOwners := samlBlockedOwners(gqlErr, refs, aliasMap)
@@ -254,26 +303,49 @@ func parseActionFileResponse(data map[string]json.RawMessage, refs []ActionFileR
 			}
 			continue
 		}
+		if gqlErr != nil {
+			for _, item := range gqlErr.Errors {
+				if len(item.Path) > 0 && item.Path[0] == alias {
+					// Both metadata spellings are queried; either may be absent.
+					// Reusable workflows can have neither.
+					if item.Type == "NOT_FOUND" && len(item.Path) == 3 && item.Path[1] == "object" &&
+						(item.Path[2] == "file" || item.Path[2] == "fileYaml" || item.Path[2] == "dockerfile" || item.Path[2] == "dockerfileLower") {
+						continue
+					}
+					results[idx].Err = fmt.Errorf("%s", item.Message)
+					break
+				}
+			}
+			if results[idx].Err != nil {
+				continue
+			}
+		}
 
 		var repo repoResponse
 		if err := json.Unmarshal(raw, &repo); err != nil {
 			results[idx].Err = fmt.Errorf("failed to parse: %w", err)
 			continue
 		}
+		if err := canonicalize(&results[idx], repo.NameWithOwner); err != nil {
+			results[idx].Err = err
+			continue
+		}
 
 		if repo.Object == nil || repo.Object.OID == "" {
 			n := len(ref.Ref)
+			var err error
 			switch {
 			case isHexString(ref.Ref) && (n == 40 || n == 64):
 				// Full SHA that doesn't resolve — commit is unreachable/orphaned
-				results[idx].Err = fmt.Errorf("commit %s does not exist or is not reachable in %s/%s",
+				err = fmt.Errorf("commit %s does not exist or is not reachable in %s/%s",
 					ref.Ref[:12], ref.Owner, ref.Repo)
 			case isHexString(ref.Ref):
 				// Short hex — ambiguous, might be a truncated SHA
-				results[idx].Err = fmt.Errorf("version %q does not resolve — if this is a commit, use the full 40-character SHA", ref.Ref)
+				err = fmt.Errorf("version %q does not resolve — if this is a commit, use the full 40-character SHA", ref.Ref)
 			default:
-				results[idx].Err = fmt.Errorf("version %q does not exist", ref.Ref)
+				err = fmt.Errorf("version %q does not exist", ref.Ref)
 			}
+			results[idx].Err = &RefNotFoundError{Owner: ref.Owner, Repo: ref.Repo, Ref: ref.Ref, Err: err}
 			continue
 		}
 
@@ -284,6 +356,7 @@ func parseActionFileResponse(data map[string]json.RawMessage, refs []ActionFileR
 		} else if repo.Object.FileYAML != nil && repo.Object.FileYAML.Object != nil {
 			results[idx].ActionYML = repo.Object.FileYAML.Object.Text
 		}
+		results[idx].Dockerfile = repo.Object.Dockerfile != nil || repo.Object.DockerfileLower != nil
 	}
 
 	return results
@@ -344,4 +417,21 @@ func isHexString(s string) bool {
 		}
 	}
 	return true
+}
+
+// canonicalize moves a result to the repository's current name.
+func canonicalize(r *ActionFileResult, canonical string) error {
+	if canonical == "" {
+		return nil
+	}
+	owner, name, ok := strings.Cut(canonical, "/")
+	if !ok || owner == "" || name == "" {
+		return fmt.Errorf("invalid canonical repository name %q", canonical)
+	}
+	if strings.EqualFold(canonical, r.Owner+"/"+r.Repo) {
+		return nil
+	}
+	r.OriginalNWO = r.Owner + "/" + r.Repo
+	r.Owner, r.Repo = owner, name
+	return nil
 }

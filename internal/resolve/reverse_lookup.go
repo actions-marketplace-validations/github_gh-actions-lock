@@ -3,6 +3,7 @@ package resolve
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
@@ -10,18 +11,18 @@ import (
 	"github.com/github/gh-actions-lock/internal/ghapi"
 )
 
-// DiscoverContaining returns (tag, branch) for sha in owner/repo, using
-// the documented REST APIs: list-branches (with compare for ancestry) and
-// list-tags. Results are cached for the lifetime of the resolver.
+// DiscoverContaining returns (tag, branch) for sha in owner/repo. Results
+// are cached for the lifetime of the resolver.
 //
-// Selection rules:
-//   - If hintRef is one of the discovered tags it wins; otherwise the first
-//     tag (lexicographic) is picked. tag may be empty when no tag points at sha.
-//   - Protected branches are searched first (hintRef → default → lex).
-//     If no protected branch contains sha, the search falls back to all
-//     branches in the same tier order.
-//   - branch is REQUIRED to be non-empty; an error is returned otherwise
-
+// Tags are checked first: when a recordable tag points at sha, it is
+// returned with an empty branch and no branch search runs. The tag is what
+// gets recorded, and the branch search can cost one compare call per branch
+// (see #267). If hintRef is one of the tags it wins; otherwise
+// pickPreferredTag prefers the highest full semver tag.
+//
+// With no tag, a containing branch is searched for (hintRef → default →
+// protected → all). Both are empty when neither exists.
+//
 // hintRef may be empty (e.g. for bare-SHA pins). The repo's default branch
 // is discovered automatically via GET /repos/{owner}/{repo} (cached).
 func (r *Resolver) DiscoverContaining(ctx context.Context, owner, repo, sha, hintRef string) (tag, branch string, err error) {
@@ -32,83 +33,162 @@ func (r *Resolver) DiscoverContaining(ctx context.Context, owner, repo, sha, hin
 // the repository's default branch (e.g. "main"). When the discovered branch
 // set contains defaultBranch it is preferred over lexicographic ordering.
 //
-// Branch search is two-phase. Phase 1 validates the likely/canonical set
-// directly (literal ref, recorded hint branch, default branch, protected
-// branches, release/v* branches) so a relevant branch is never missed because
-// it sorts beyond the paginated listing cap. Phase 2 — a full protected-first
-// then all-branches scan — runs only when phase 1 finds nothing. An orphan
-// error is returned only if both phases fail to place the commit.
+// The branch search, run only when no tag points at sha, is two-phase.
+// Phase 1 validates the likely/canonical set directly (literal ref, recorded
+// hint branch, default branch, protected branches, release/v* branches) so a
+// relevant branch is never missed because it sorts beyond the paginated
+// listing cap. Phase 2 — a full protected-first then all-branches scan — runs
+// only when phase 1 finds nothing.
 func (r *Resolver) DiscoverContainingDefault(ctx context.Context, owner, repo, sha, hintRef, defaultBranch string) (tag, branch string, err error) {
-	// Phase 0: check named branches directly (ref, hint, default) — one
-	// REST call each, no pagination.
-	named := r.namedBranches(ctx, owner, repo, sha, hintRef, defaultBranch)
-	branch, err = r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, named)
+	c := refCandidates{r: r, owner: owner, repo: repo}
+	tags, err := c.tagsAt(ctx, sha)
 	if err != nil {
 		return "", "", err
+	}
+	if len(tags) > 0 {
+		return pickPreferredTag(tags, hintRef), "", nil
+	}
+	branch, err = c.containingBranch(ctx, sha, hintRef, defaultBranch)
+	if err != nil {
+		return "", "", err
+	}
+	return "", branch, nil
+}
+
+// refCandidates answers "which tag or branch could the lockfile record for
+// this commit": a name the Actions backend accepts that, looked up the way
+// the backend looks it up (tag first, then branch), reaches the commit.
+// Every reverse-lookup candidate goes through it.
+type refCandidates struct {
+	r           *Resolver
+	owner, repo string
+}
+
+// tagsAt returns the recordable tags pointing at sha. The listing's first
+// page is cached and shared; when it has none of them, every later page is
+// read before falling back to the slower branch search.
+func (c refCandidates) tagsAt(ctx context.Context, sha string) ([]string, error) {
+	first, err := c.r.ListTagsForRepo(ctx, c.owner, c.repo)
+	if err != nil {
+		return nil, err
+	}
+	recordable := func(names []string) []string {
+		return slices.DeleteFunc(names, func(n string) bool { return !ghapi.RecordableRefName(n) })
+	}
+	var names []string
+	for _, t := range first {
+		if strings.EqualFold(t.SHA, sha) {
+			names = append(names, t.Name)
+		}
+	}
+	// Filter before deciding to read more: an unrecordable tag on the first
+	// page must not stop the search for a recordable one.
+	names = recordable(names)
+	if len(names) == 0 && len(first) >= 100 {
+		all, err := c.r.gh.TagsAtCommit(ctx, c.owner, c.repo, sha)
+		if err != nil {
+			return nil, err
+		}
+		names = recordable(all)
+	}
+	return names, nil
+}
+
+// RefNamesCommit reports whether `uses: owner/repo@name` would run exactly
+// sha: name is recordable and, looked up the way the Actions backend looks
+// it up (tag first, then branch), points at sha now. Repairing a full-SHA
+// `uses:` to a recorded ref goes through it, whether that ref was recorded
+// as a tag or a branch.
+func (r *Resolver) RefNamesCommit(ctx context.Context, owner, repo, name, sha string) (bool, error) {
+	return refCandidates{r: r, owner: owner, repo: repo}.namesCommit(ctx, name, sha)
+}
+
+func (c refCandidates) namesCommit(ctx context.Context, name, sha string) (bool, error) {
+	if !ghapi.RecordableRefName(name) {
+		return false, nil
+	}
+	t, err := c.r.gh.LookupRefName(ctx, c.owner, c.repo, name)
+	return err == nil && t.Kind != ghapi.NoRef && strings.EqualFold(t.Commit, sha), err
+}
+
+// containingBranch returns the first recordable branch containing sha in
+// the phased search order. A branch whose name is also a tag resolves to
+// the tag, so it is checked by exact tag name and the search continues
+// without it.
+func (c refCandidates) containingBranch(ctx context.Context, sha, hintRef, defaultBranch string) (string, error) {
+	shadowed := map[string]bool{}
+	for {
+		branch, err := c.r.searchContainingBranch(ctx, c.owner, c.repo, sha, hintRef, defaultBranch, shadowed)
+		if err != nil || branch == "" {
+			return branch, err
+		}
+		isTag, err := c.r.gh.TagExists(ctx, c.owner, c.repo, branch)
+		if err != nil {
+			return "", err
+		}
+		if !isTag {
+			return branch, nil
+		}
+		shadowed[branch] = true
+	}
+}
+
+// searchContainingBranch runs the phased branch search, skipping branches
+// named in skip and names the Actions backend doesn't accept.
+func (r *Resolver) searchContainingBranch(ctx context.Context, owner, repo, sha, hintRef, defaultBranch string, skip map[string]bool) (string, error) {
+	without := func(cands []ghapi.BranchHead) []ghapi.BranchHead {
+		out := cands[:0:0]
+		for _, b := range cands {
+			if !skip[b.Name] && ghapi.RecordableRefName(b.Name) {
+				out = append(out, b)
+			}
+		}
+		return out
+	}
+
+	// Phase 0: check named branches directly (ref, hint, default) — one
+	// REST call each, no pagination.
+	named := without(r.namedBranches(ctx, owner, repo, sha, hintRef, defaultBranch))
+	branch, err := r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, named)
+	if err != nil || branch != "" {
+		return branch, err
 	}
 
 	// Phase 1: canonical "likely" branches (protected + release), fetched
 	// only when the cheap named-branch check didn't find a match.
-	if branch == "" {
-		likely := r.LikelyBranches(ctx, owner, repo, sha, hintRef, defaultBranch)
-		// Dedup named branches already checked.
-		namedSeen := make(map[string]bool, len(named))
-		for _, b := range named {
-			namedSeen[b.Name] = true
+	likely := r.LikelyBranches(ctx, owner, repo, sha, hintRef, defaultBranch)
+	namedSeen := make(map[string]bool, len(named))
+	for _, b := range named {
+		namedSeen[b.Name] = true
+	}
+	var remaining []ghapi.BranchHead
+	for _, b := range likely {
+		if !namedSeen[b.Name] {
+			remaining = append(remaining, b)
 		}
-		var remaining []ghapi.BranchHead
-		for _, b := range likely {
-			if !namedSeen[b.Name] {
-				remaining = append(remaining, b)
-			}
-		}
-		branch, err = r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, remaining)
-		if err != nil {
-			return "", "", err
-		}
+	}
+	branch, err = r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, without(remaining))
+	if err != nil || branch != "" {
+		return branch, err
 	}
 
 	// Phase 2: full paginated scan, only on a phase-1 miss.
-	if branch == "" {
-		branches, lerr := r.ListBranches(ctx, owner, repo)
-		if lerr != nil {
-			return "", "", lerr
-		}
-		protectedBranches := make([]ghapi.BranchHead, 0, len(branches))
-		for _, b := range branches {
-			if b.Protected {
-				protectedBranches = append(protectedBranches, b)
-			}
-		}
-		branch, err = r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, protectedBranches)
-		if err != nil {
-			return "", "", err
-		}
-		if branch == "" {
-			branch, err = r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, branches)
-			if err != nil {
-				return "", "", err
-			}
-		}
-	}
-
-	// No branch found — proceed without one. The commit may exist only
-	// on refs/tags (lightweight repos, GitHub Releases, etc.).
-
-	// Discover tags pointing at sha.
-	allTags, err := r.ListTagsForRepo(ctx, owner, repo)
+	branches, err := r.ListBranches(ctx, owner, repo)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	var tagNames []string
-	for _, t := range allTags {
-		if strings.EqualFold(t.SHA, sha) {
-			tagNames = append(tagNames, t.Name)
+	branches = without(branches)
+	protectedBranches := make([]ghapi.BranchHead, 0, len(branches))
+	for _, b := range branches {
+		if b.Protected {
+			protectedBranches = append(protectedBranches, b)
 		}
 	}
-	tag = pickPreferredTag(tagNames, hintRef)
-
-	return tag, branch, nil
+	branch, err = r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, protectedBranches)
+	if err != nil || branch != "" {
+		return branch, err
+	}
+	return r.findContainingBranch(ctx, owner, repo, sha, hintRef, defaultBranch, branches)
 }
 
 // findContainingBranch returns the name of the first branch (from the given
@@ -252,8 +332,9 @@ type LookupIssue struct {
 
 // ReverseLookup leaves symbolic refs unchanged and reverse-lookups bare SHA
 // refs via DiscoverContaining. For bare SHAs it populates dep.Tag and dep.Branch
-// and computes the canonical @ref. The ref priority is:
-// tag (semver-ish release) > protected branch > default branch > any branch.
+// and computes the canonical @ref. Exact tags take precedence over branch
+// heads. A containing branch remains metadata when its head differs from SHA,
+// so historical pins on the same branch keep distinct refs.
 // When the canonical ref differs from dep.Ref the change is recorded in
 // the returned rewrites map and dep.Ref is updated in place.
 //
@@ -300,9 +381,13 @@ func (r *Resolver) ReverseLookup(ctx context.Context, deps []dep.Dependency) (ma
 			newRef = branch
 		}
 		if newRef == "" {
-			newRef = branch
+			if head, ok := r.GetBranchHead(ctx, owner, repo, branch); ok && strings.EqualFold(head.SHA, d.SHA) {
+				newRef = branch
+			}
 		}
-		if newRef == "" || newRef == d.Ref {
+		// An entry may record a ref containing @, but `uses:` can't name
+		// one, so such a use keeps its SHA.
+		if newRef == "" || newRef == d.Ref || strings.Contains(newRef, "@") {
 			continue
 		}
 		rewrites[d.NWO+"@"+d.Ref] = d.NWO + "@" + newRef

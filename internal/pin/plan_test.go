@@ -2,10 +2,11 @@ package pin
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/github/gh-actions-lock/internal/dep"
-	"github.com/github/gh-actions-lock/internal/lockfile"
 	"github.com/github/gh-actions-lock/internal/pipeline/checks"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
@@ -42,6 +43,7 @@ func TestNarrowDirectDeps_PreservesRefWhenExactTagIsFromAnotherFamily(t *testing
 		context.Background(),
 		PlanOptions{Tagger: tag.NewListerForTest(t, reg)},
 		deps,
+		nil,
 		direct,
 		rewrites,
 		make(map[int]bool),
@@ -51,6 +53,45 @@ func TestNarrowDirectDeps_PreservesRefWhenExactTagIsFromAnotherFamily(t *testing
 	assert.Empty(t, rewrites)
 }
 
+func TestNarrowDirectDeps_PathPrefixedRefNarrowsWithinItsFamily(t *testing.T) {
+	const sha = "5555555555555555555555555555555555555555"
+
+	reg := &httpmock.Registry{}
+	reg.Register(
+		httpmock.REST("GET", `repos/octo/tools/tags`),
+		httpmock.JSONResponse(httpmock.TagListResponse(
+			"v2.0.0", sha,
+			"lint/v0.9.0", sha,
+			"verify/v0.5.1", sha,
+			"verify/v0.4.0", sha,
+		)),
+	)
+	reg.Register(
+		httpmock.REST("GET", `repos/octo/tools/releases`),
+		httpmock.JSONResponse([]map[string]any{}),
+	)
+
+	deps := []dep.Dependency{{NWO: "octo/tools", Path: "verify", Ref: "verify/v0", SHA: sha}}
+	direct := lockfile.NewDirectTracker(
+		[]parserlock.ActionRef{{Owner: "octo", Repo: "tools", Path: "verify", Ref: "verify/v0"}},
+		deps,
+	)
+	rewrites := make(map[string]string)
+
+	narrowDirectDeps(
+		context.Background(),
+		PlanOptions{Tagger: tag.NewListerForTest(t, reg)},
+		deps,
+		nil,
+		direct,
+		rewrites,
+		make(map[int]bool),
+	)
+
+	assert.Equal(t, "verify/v0.5.1", deps[0].Ref)
+	assert.Equal(t, map[string]string{"octo/tools@verify/v0": "octo/tools@verify/v0.5.1"}, rewrites)
+}
+
 func TestNarrowDirectDeps_SameNWOSiblingRefsNormalizeIndependently(t *testing.T) {
 	const (
 		patchSHA = "4444444444444444444444444444444444444444"
@@ -58,6 +99,8 @@ func TestNarrowDirectDeps_SameNWOSiblingRefsNormalizeIndependently(t *testing.T)
 	)
 
 	reg := &httpmock.Registry{}
+
+	httpmock.NoTagsNamed(reg, "actions", "checkout")
 	reg.Register(
 		httpmock.REST("GET", `repos/actions/checkout/tags`),
 		httpmock.JSONResponse(httpmock.TagListResponse("v4.2.1", patchSHA, "v21", bareSHA)),
@@ -94,7 +137,7 @@ func TestNarrowDirectDeps_SameNWOSiblingRefsNormalizeIndependently(t *testing.T)
 	preserved := make(map[int]bool)
 	tagger := tag.NewListerForTest(t, reg)
 
-	narrowDirectDeps(context.Background(), PlanOptions{Tagger: tagger}, deps, direct, rewrites, preserved)
+	narrowDirectDeps(context.Background(), PlanOptions{Tagger: tagger}, deps, nil, direct, rewrites, preserved)
 
 	resolver, err := resolve.New("github.com", pinpool.New(2, nil), resolve.WithTransport(reg))
 	require.NoError(t, err)
@@ -105,6 +148,7 @@ func TestNarrowDirectDeps_SameNWOSiblingRefsNormalizeIndependently(t *testing.T)
 		deps,
 		direct,
 		preserved,
+		nil,
 	)
 	require.NoError(t, err)
 	assert.Empty(t, issues)
@@ -113,10 +157,7 @@ func TestNarrowDirectDeps_SameNWOSiblingRefsNormalizeIndependently(t *testing.T)
 	assert.Equal(t, "actions/checkout@v21", reverseRewrites["actions/checkout@"+bareSHA])
 }
 
-// TestPlanWorkflow_PartialResolutionFailure verifies that when one ref in a
-// workflow fails resolution (e.g. repo not found), only the failed ref is
-// marked Unresolved. The successful ref proceeds through reachability and
-// pinning. This is the cascade-failure regression test.
+// An incomplete graph must not become an apparently complete lockfile.
 func TestPlanWorkflow_PartialResolutionFailure(t *testing.T) {
 	reg := &httpmock.Registry{}
 	defer reg.Verify(t)
@@ -174,33 +215,14 @@ func TestPlanWorkflow_PartialResolutionFailure(t *testing.T) {
 
 	result, err := planWorkflow(context.Background(), wr, opts, func(string) {})
 	require.NoError(t, err)
-
-	// Classify entries.
-	var unresolved, pinned []Entry
-	for _, e := range result.entries {
-		switch e.Resolution {
-		case Unresolved:
-			unresolved = append(unresolved, e)
-		case Pinned:
-			pinned = append(pinned, e)
-		}
+	require.Len(t, result.entries, 2)
+	for _, entry := range result.entries {
+		assert.Equal(t, Unresolved, entry.Resolution)
+		assert.Contains(t, entry.Reason, "bad/private@main")
 	}
-
-	// bad/private must be unresolved.
-	require.Len(t, unresolved, 1, "expected exactly one unresolved entry")
-	assert.Equal(t, "bad/private", unresolved[0].NWO)
-	assert.Equal(t, "main", unresolved[0].Ref)
-	assert.Contains(t, unresolved[0].Reason, "not found")
-
-	// good/action must be pinned (not poisoned by the bad ref).
-	require.Len(t, pinned, 1, "expected exactly one pinned entry")
-	assert.Equal(t, "good/action", pinned[0].NWO)
-	assert.Equal(t, goodSHA, pinned[0].SHA)
+	assert.Empty(t, result.wplans)
 }
 
-// TestPlanWorkflow_AllResolutionsFail verifies that when ALL refs in a
-// workflow fail resolution, every finding is marked Unresolved and no
-// reachability is attempted.
 func TestPlanWorkflow_AllResolutionsFail(t *testing.T) {
 	reg := &httpmock.Registry{}
 	defer reg.Verify(t)
@@ -243,12 +265,12 @@ func TestPlanWorkflow_AllResolutionsFail(t *testing.T) {
 		Pool:     pool,
 	}, func(string) {})
 	require.NoError(t, err)
-
 	require.Len(t, result.entries, 2)
-	for _, e := range result.entries {
-		assert.Equal(t, Unresolved, e.Resolution, "expected %s to be Unresolved", e.NWO)
-		assert.Contains(t, e.Reason, "not found")
+	for _, entry := range result.entries {
+		assert.Equal(t, Unresolved, entry.Resolution)
+		assert.Contains(t, entry.Reason, "not found")
 	}
+	assert.Empty(t, result.wplans)
 }
 
 func newTransitivePlanFixture(t *testing.T, compSHA, transSHA string) (*resolve.Resolver, *pinpool.Pool, *tag.Lister) {
@@ -342,6 +364,36 @@ func TestPlanWorkflow_TransitiveDepUsesDiscoveredRef(t *testing.T) {
 	assert.True(t, comp.Direct, "composite is a direct workflow use")
 }
 
+func TestPlanWorkflow_NewCompositeEdgeToRecordedDirectDep(t *testing.T) {
+	compSHA := "1111111111111111111111111111111111111111"
+	transSHA := "2222222222222222222222222222222222222222"
+	resolver, pool, tagger := newTransitivePlanFixture(t, compSHA, transSHA)
+
+	direct := parserlock.ActionRef{Owner: "trans", Repo: "dep", Ref: "v2"}
+	wr := checks.WorkflowReport{
+		Path: ".github/workflows/test.yml",
+		Findings: []checks.Finding{{
+			ActionRef:  &parserlock.ActionRef{Owner: "comp", Repo: "action", Ref: "v1.0.0"},
+			Category:   "unpinned",
+			Severity:   checks.SeverityWarning,
+			Confidence: checks.ConfidenceHigh,
+		}},
+		ActionRefs: []parserlock.ActionRef{{Owner: "comp", Repo: "action", Ref: "v1.0.0"}, direct},
+		Inventory: []checks.InventoryEntry{{
+			Dep:    dep.Dependency{NWO: "trans/dep", Ref: "v2", SHA: transSHA},
+			Direct: true,
+		}},
+	}
+
+	result, err := planWorkflow(context.Background(), wr, PlanOptions{Resolver: resolver, Pool: pool, Tagger: tagger}, func(string) {})
+	require.NoError(t, err)
+
+	rec := &Record{Entries: result.entries}
+	assert.Equal(t, []string{"comp/action@v1.0.0"}, buildParentMap(rec, wr.Path)["trans/dep@v2"],
+		"the new composite's edge to the recorded dep must survive")
+	assert.True(t, buildDirectKeys(rec, wr.Path)["trans/dep@v2"], "the recorded dep stays a direct root")
+}
+
 // TestNarrowVerifiedEntries_StickyPrecision locks the fast-path narrowing
 // guard: an already-recorded direct dep the user kept at an imprecise semver
 // ref (v4) must not be narrowed to a full tag on a no-op re-pin, and a
@@ -380,8 +432,9 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 	t.Run("imprecise v4 marked sticky is left as v4", func(t *testing.T) {
 		tagger, _ := newTagger(t)
 		opts := PlanOptions{
-			Tagger:           tagger,
-			prevImpreciseNWO: map[string]bool{"actions/checkout": true},
+			Tagger:              tagger,
+			Resolver:            tagResolver(t, "actions", "checkout", "v4.2.1", sha),
+			prevImpreciseFamily: map[string]bool{"actions/checkout@": true},
 		}
 
 		result, err := planWorkflow(context.Background(), fastPathReport("v4"), opts, func(string) {})
@@ -394,6 +447,31 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 		assert.Empty(t, result.wplans[0].Rewrites, "no workflow rewrite for a sticky entry")
 	})
 
+	t.Run("sticky tag family does not block another family in the same repo", func(t *testing.T) {
+		reg := &httpmock.Registry{}
+		reg.RegisterReusable(
+			httpmock.REST("GET", `repos/actions/checkout/tags`),
+			httpmock.JSONResponse([]any{
+				map[string]any{"name": "build/v0", "commit": map[string]any{"sha": sha}},
+				map[string]any{"name": "build/v0.5.1", "commit": map[string]any{"sha": sha}},
+			}),
+		)
+		opts := PlanOptions{
+			Tagger:              tag.NewListerForTest(t, reg),
+			Resolver:            tagResolver(t, "actions", "checkout", "build/v0.5.1", sha),
+			prevImpreciseFamily: map[string]bool{"actions/checkout@verify/": true},
+		}
+		report := fastPathReport("build/v0")
+		report.ActionRefs = []parserlock.ActionRef{{Owner: "actions", Repo: "checkout", Ref: "build/v0"}}
+
+		result, err := planWorkflow(context.Background(), report, opts, func(string) {})
+		require.NoError(t, err)
+
+		require.Len(t, result.entries, 1)
+		assert.Equal(t, "build/v0.5.1", result.entries[0].Ref)
+		assert.Equal(t, "build/v0", result.entries[0].AutoFixedRef)
+	})
+
 	t.Run("sticky sibling does not suppress SHA metadata repair", func(t *testing.T) {
 		tagger, _ := newTagger(t)
 		report := fastPathReport(sha)
@@ -404,8 +482,9 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 			Ref:   sha,
 		}}
 		opts := PlanOptions{
-			Tagger:           tagger,
-			prevImpreciseNWO: map[string]bool{"actions/checkout": true},
+			Tagger:              tagger,
+			Resolver:            tagResolver(t, "actions", "checkout", "v4.2.1", sha),
+			prevImpreciseFamily: map[string]bool{"actions/checkout@": true},
 		}
 
 		result, err := planWorkflow(context.Background(), report, opts, func(string) {})
@@ -441,7 +520,14 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 	})
 
 	t.Run("SHA metadata repairs to branch", func(t *testing.T) {
-		tagger, _ := newTagger(t)
+		tagger, reg := newTagger(t)
+		httpmock.NoTagsNamed(reg, "actions", "checkout")
+		reg.Register(httpmock.REST("GET", `repos/actions/checkout/git/ref/heads/main`),
+			httpmock.JSONResponse(map[string]any{
+				"ref": "refs/heads/main", "object": map[string]any{"sha": sha, "type": "commit"},
+			}))
+		resolver, err := resolve.New("github.com", pinpool.New(2, nil), resolve.WithTransport(reg))
+		require.NoError(t, err)
 		report := fastPathReport(sha)
 		report.Inventory[0].Dep.Branch = "main"
 		report.ActionRefs = []parserlock.ActionRef{{
@@ -450,7 +536,7 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 			Ref:   sha,
 		}}
 
-		result, err := planWorkflow(context.Background(), report, PlanOptions{Tagger: tagger}, func(string) {})
+		result, err := planWorkflow(context.Background(), report, PlanOptions{Tagger: tagger, Resolver: resolver}, func(string) {})
 		require.NoError(t, err)
 
 		require.Len(t, result.entries, 1)
@@ -460,6 +546,45 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 			map[string]string{"actions/checkout@" + sha: "actions/checkout@main"},
 			result.wplans[0].Rewrites,
 		)
+	})
+
+	t.Run("SHA metadata never repairs to a tag-shadowed branch", func(t *testing.T) {
+		tagger, reg := newTagger(t)
+		reg.Register(httpmock.REST("GET", `repos/actions/checkout/git/ref/heads/main`),
+			httpmock.JSONResponse(httpmock.GitRefResponse("refs/heads/main", sha)))
+		reg.Register(httpmock.REST("GET", `repos/actions/checkout/git/ref/tags/main`),
+			httpmock.JSONResponse(httpmock.GitRefResponse("refs/tags/main", "dddddddddddddddddddddddddddddddddddddddd")))
+		resolver, err := resolve.New("github.com", pinpool.New(2, nil), resolve.WithTransport(reg))
+		require.NoError(t, err)
+		report := fastPathReport(sha)
+		report.Inventory[0].Dep.Branch = "main"
+		report.ActionRefs = []parserlock.ActionRef{{Owner: "actions", Repo: "checkout", Ref: sha}}
+
+		result, err := planWorkflow(context.Background(), report, PlanOptions{Tagger: tagger, Resolver: resolver}, func(string) {})
+		require.NoError(t, err)
+
+		require.Len(t, result.entries, 1)
+		assert.Equal(t, sha, result.entries[0].Ref, "@main would name the tag's commit")
+		assert.Empty(t, result.wplans[0].Rewrites)
+	})
+
+	t.Run("SHA metadata repairs to a non-semver tag at the commit", func(t *testing.T) {
+		tagger, reg := newTagger(t)
+		reg.Register(httpmock.REST("GET", `repos/actions/checkout/git/ref/tags/z-129$`),
+			httpmock.JSONResponse(httpmock.GitRefResponse("refs/tags/z-129", sha)))
+		resolver, err := resolve.New("github.com", pinpool.New(2, nil), resolve.WithTransport(reg))
+		require.NoError(t, err)
+		report := fastPathReport(sha)
+		// A non-semver recorded ref is stored as a branch name.
+		report.Inventory[0].Dep.Branch = "z-129"
+		report.ActionRefs = []parserlock.ActionRef{{Owner: "actions", Repo: "checkout", Ref: sha}}
+
+		result, err := planWorkflow(context.Background(), report, PlanOptions{Tagger: tagger, Resolver: resolver}, func(string) {})
+		require.NoError(t, err)
+
+		require.Len(t, result.entries, 1)
+		assert.Equal(t, "z-129", result.entries[0].Ref)
+		assert.Equal(t, map[string]string{"actions/checkout@" + sha: "actions/checkout@z-129"}, result.wplans[0].Rewrites)
 	})
 
 	t.Run("repair preserves source NWO spelling", func(t *testing.T) {
@@ -472,7 +597,7 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 			Ref:   sha,
 		}}
 
-		result, err := planWorkflow(context.Background(), report, PlanOptions{Tagger: tagger}, func(string) {})
+		result, err := planWorkflow(context.Background(), report, PlanOptions{Tagger: tagger, Resolver: tagResolver(t, "actions", "checkout", "v4.2.1", sha)}, func(string) {})
 		require.NoError(t, err)
 
 		require.Len(t, result.entries, 1)
@@ -516,7 +641,7 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 	t.Run("branch ref main is NOT narrowed", func(t *testing.T) {
 		// main is not version-shaped, so narrowing must not touch it.
 		// Non-version refs are intentional choices (e.g. vercel/next.js@canary).
-		opts := PlanOptions{Tagger: nil, prevImpreciseNWO: map[string]bool{}}
+		opts := PlanOptions{Tagger: nil, prevImpreciseFamily: map[string]bool{}}
 
 		result, err := planWorkflow(context.Background(), fastPathReport("main"), opts, func(string) {})
 		require.NoError(t, err)
@@ -529,7 +654,225 @@ func TestNarrowVerifiedEntries_StickyPrecision(t *testing.T) {
 	})
 }
 
-func TestPlanRejectsConflictingSameRunRepairs(t *testing.T) {
+func TestPlanPreservesDifferentHistoricalSHAsOnSameBranch(t *testing.T) {
+	const headSHA = "cccccccccccccccccccccccccccccccccccccccc"
+	shas := []string{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}
+	for _, tt := range []struct {
+		name   string
+		locked int
+	}{
+		{name: "fresh lockfile"},
+		{name: "existing lockfile", locked: 2},
+		{name: "new workflow with existing lockfile", locked: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			httpmock.NoTagsNamed(reg, "owner", "action")
+			defer reg.Verify(t)
+			reg.Register(httpmock.REST("GET", `repos/owner/action/git/ref/heads/main`),
+				httpmock.JSONResponse(map[string]any{
+					"ref": "refs/heads/main", "object": map[string]any{"sha": headSHA, "type": "commit"},
+				}))
+			if tt.locked < len(shas) {
+				reg.Register(httpmock.REST("GET", `repos/owner/action$`),
+					httpmock.JSONResponse(map[string]any{"default_branch": "main"}))
+				reg.Register(httpmock.REST("GET", `repos/owner/action/tags`),
+					httpmock.JSONResponse(httpmock.TagListResponse()))
+				for _, sha := range shas[tt.locked:] {
+					reg.Register(httpmock.REST("GET", `repos/owner/action/compare/`+sha+`\.\.\.`+headSHA),
+						httpmock.JSONResponse(httpmock.CompareAncestorResponse(sha)))
+				}
+			}
+			pool := pinpool.New(2, nil)
+			resolver, err := resolve.New("github.com", pool, resolve.WithTransport(reg))
+			require.NoError(t, err)
+			report := &checks.Report{}
+			for i, sha := range shas {
+				d := dep.Dependency{Hostname: "github.com", NWO: "owner/action", Ref: sha, SHA: sha, Branch: "main"}
+				resolver.SeedFromLockfile([]dep.Dependency{d})
+				wr := checks.WorkflowReport{
+					Path:       ".github/workflows/" + sha + ".yml",
+					ActionRefs: []parserlock.ActionRef{{Owner: "owner", Repo: "action", Ref: sha}},
+				}
+				if i < tt.locked {
+					wr.Inventory = []checks.InventoryEntry{{Dep: d, File: wr.Path, Direct: true}}
+				} else {
+					wr.Findings = []checks.Finding{{Category: checks.NotPinned, Severity: checks.SeverityError}}
+				}
+				report.Workflows = append(report.Workflows, wr)
+			}
+
+			record, err := Plan(context.Background(), report, PlanOptions{
+				Resolver: resolver, Tagger: tag.NewListerForTest(t, reg), Pool: pool,
+			})
+			require.NoError(t, err)
+			require.Len(t, record.Entries, len(shas))
+			for i, entry := range record.Entries {
+				assert.Equal(t, shas[i], entry.Ref)
+				assert.Equal(t, shas[i], entry.SHA)
+				assert.Equal(t, "main", entry.OnBranch)
+			}
+			require.Len(t, record.Workflows, len(shas))
+			for _, wp := range record.Workflows {
+				assert.Empty(t, wp.Rewrites)
+			}
+		})
+	}
+}
+
+func TestPlanNormalizationRespectsLockedTarget(t *testing.T) {
+	const (
+		oldSHA  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		headSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	for _, tt := range []struct {
+		name      string
+		nwo       string
+		lockedRef string
+		lockedSHA string
+		tag       string
+		wantRef   string
+	}{
+		{
+			name: "branch pinned to another commit", nwo: "owner/action",
+			lockedRef: "main", lockedSHA: oldSHA, wantRef: headSHA,
+		},
+		{
+			name: "tag pinned to another commit", nwo: "owner/action",
+			lockedRef: "v1.0.0", lockedSHA: oldSHA, tag: "v1.0.0", wantRef: headSHA,
+		},
+		{
+			name: "matching branch pin permits normalization", nwo: "owner/action",
+			lockedRef: "main", lockedSHA: headSHA, wantRef: "main",
+		},
+		{
+			name: "matching tag pin permits normalization", nwo: "owner/action",
+			lockedRef: "v1.0.0", lockedSHA: headSHA, tag: "v1.0.0", wantRef: "v1.0.0",
+		},
+		{
+			name: "repository case does not bypass locked pin", nwo: "Owner/Action",
+			lockedRef: "main", lockedSHA: oldSHA, wantRef: headSHA,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			reg.RegisterReusable(httpmock.REST("GET", `/git/ref/tags/`), httpmock.StatusResponse(404))
+			defer reg.Verify(t)
+			reg.Register(httpmock.REST("GET", `repos/`+tt.nwo+`$`),
+				httpmock.JSONResponse(map[string]any{"default_branch": "main"}))
+			wantBranch := ""
+			if tt.tag == "" {
+				wantBranch = "main"
+				reg.Register(httpmock.REST("GET", `repos/`+tt.nwo+`/git/ref/heads/main`),
+					httpmock.JSONResponse(map[string]any{
+						"ref": "refs/heads/main", "object": map[string]any{"sha": headSHA, "type": "commit"},
+					}))
+			}
+			tags := httpmock.TagListResponse()
+			if tt.tag != "" {
+				tags = httpmock.TagListResponse(tt.tag, headSHA)
+			}
+			reg.Register(httpmock.REST("GET", `repos/`+tt.nwo+`/tags`), httpmock.JSONResponse(tags))
+			store, err := lockfile.LoadState(t.TempDir(), fakeMeta{})
+			require.NoError(t, err)
+			locked := dep.Dependency{Hostname: "github.com", NWO: "owner/action", Ref: tt.lockedRef, SHA: tt.lockedSHA}
+			require.NoError(t, store.Set(context.Background(), "existing.yml", []dep.Dependency{locked}, nil, nil))
+			pool := pinpool.New(2, nil)
+			resolver, err := resolve.New("github.com", pool, resolve.WithTransport(reg))
+			require.NoError(t, err)
+			resolver.SeedFromLockfile([]dep.Dependency{{Hostname: "github.com", NWO: tt.nwo, Ref: headSHA, SHA: headSHA}})
+			owner, repo := splitNWO(tt.nwo)
+			report := &checks.Report{Workflows: []checks.WorkflowReport{
+				{
+					Path:      ".github/workflows/existing.yml",
+					Inventory: []checks.InventoryEntry{{Dep: locked, Direct: true}},
+				},
+				{
+					Path:       ".github/workflows/new.yml",
+					ActionRefs: []parserlock.ActionRef{{Owner: owner, Repo: repo, Ref: headSHA}},
+					Findings:   []checks.Finding{{Category: checks.NotPinned, Severity: checks.SeverityError}},
+				},
+			}}
+
+			record, err := Plan(context.Background(), report, PlanOptions{
+				Resolver: resolver, Tagger: tag.NewListerForTest(t, reg), Store: store, Pool: pool,
+			})
+			require.NoError(t, err)
+			require.Len(t, record.Entries, 2)
+			assert.Equal(t, tt.lockedRef, record.Entries[0].Ref)
+			assert.Equal(t, tt.lockedSHA, record.Entries[0].SHA)
+			assert.Equal(t, tt.wantRef, record.Entries[1].Ref)
+			assert.Equal(t, headSHA, record.Entries[1].SHA)
+			assert.Equal(t, wantBranch, record.Entries[1].OnBranch)
+			assert.Equal(t, tt.tag, record.Entries[1].Tag)
+			require.Len(t, record.Workflows, 2)
+			assert.Empty(t, record.Workflows[0].Rewrites)
+			if tt.wantRef == headSHA {
+				assert.Empty(t, record.Workflows[1].Rewrites)
+			} else {
+				assert.Equal(t, map[string]string{tt.nwo + "@" + headSHA: tt.nwo + "@" + tt.wantRef}, record.Workflows[1].Rewrites)
+			}
+		})
+	}
+}
+
+// TestNarrowVerifiedEntries_SHARepairRequiresTagAtCommit is #174: the
+// recorded tag of a full-SHA entry is lock data, not proof. Rewriting
+// `uses:` to a tag that doesn't point at the locked commit would launder a
+// fork commit under a benign-looking tag.
+func TestNarrowVerifiedEntries_SHARepairRequiresTagAtCommit(t *testing.T) {
+	const (
+		sha   = "373d742f768e37e4e68d84ada06be93fb2ce64d8"
+		other = "d23441a49e5d9e4ba0dd8e0f0b5b86ff8ad2e2d5"
+	)
+	tests := []struct {
+		name    string
+		tags    []string
+		wantRef string
+	}{
+		{"tag at another commit", []string{"v6.1.0", other}, sha},
+		{"tag missing upstream", []string{"v4.2.2", other}, sha},
+		{"tag at the locked commit", []string{"v6.1.0", sha}, "v6.1.0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			reg.Register(httpmock.REST("GET", `repos/actions/checkout/tags`),
+				httpmock.JSONResponse(httpmock.TagListResponse(tt.tags...)))
+			report := checks.WorkflowReport{
+				Path: ".github/workflows/ci.yml",
+				Inventory: []checks.InventoryEntry{{
+					Dep:    dep.Dependency{NWO: "actions/checkout", Ref: sha, SHA: sha, Tag: "v6.1.0"},
+					File:   ".github/workflows/ci.yml",
+					Direct: true,
+				}},
+				ActionRefs: []parserlock.ActionRef{{Owner: "actions", Repo: "checkout", Ref: sha}},
+			}
+
+			opts := PlanOptions{Tagger: tag.NewListerForTest(t, reg), Resolver: tagResolver(t, "actions", "checkout", tt.tags...)}
+			result, err := planWorkflow(context.Background(), report, opts, func(string) {})
+			require.NoError(t, err)
+
+			require.Len(t, result.entries, 1)
+			assert.Equal(t, tt.wantRef, result.entries[0].Ref)
+			require.Len(t, result.wplans, 1)
+			if tt.wantRef == sha {
+				assert.Empty(t, result.wplans[0].Rewrites, "no rewrite to a tag that doesn't point at the commit")
+				assert.Empty(t, result.entries[0].AutoFixedRef)
+			}
+		})
+	}
+}
+
+// TestPlanRepairsOnlyTheSHAItsRecordedTagPeelsTo covers two workflows that
+// record the same tag for different SHAs. Before #174 both were repaired to
+// the tag and conflicted (#167). A repair names the commit by its tag, so
+// only the SHA the tag points at now is rewritten, even if the tag's history
+// contains the other.
+func TestPlanRepairsOnlyTheSHAItsRecordedTagPeelsTo(t *testing.T) {
 	const firstSHA = "abc1230000000000000000000000000000000000"
 	const secondSHA = "def4560000000000000000000000000000000000"
 	report := func(path, sha string) checks.WorkflowReport {
@@ -546,17 +889,24 @@ func TestPlanRejectsConflictingSameRunRepairs(t *testing.T) {
 		}
 	}
 
-	_, err := Plan(context.Background(), &checks.Report{
+	reg := &httpmock.Registry{}
+	reg.Register(httpmock.REST("GET", `repos/actions/checkout/tags`),
+		httpmock.JSONResponse(httpmock.TagListResponse("v4.2.1", firstSHA)))
+	record, err := Plan(context.Background(), &checks.Report{
 		Workflows: []checks.WorkflowReport{
 			report(".github/workflows/first.yml", firstSHA),
 			report(".github/workflows/second.yml", secondSHA),
 		},
 	}, PlanOptions{
-		Tagger: new(tag.Lister),
-		Pool:   pinpool.New(2, nil),
+		Tagger:   tag.NewListerForTest(t, reg),
+		Resolver: tagResolver(t, "actions", "checkout", "v4.2.1", firstSHA),
+		Pool:     pinpool.New(2, nil),
 	})
 
-	require.ErrorContains(t, err, "conflicting planned target actions/checkout@v4.2.1")
+	require.NoError(t, err)
+	require.Len(t, record.Entries, 2)
+	assert.Equal(t, "v4.2.1", record.Entries[0].Ref)
+	assert.Equal(t, secondSHA, record.Entries[1].Ref)
 }
 
 func TestPlanRejectsRepairConflictingWithSymbolicEntry(t *testing.T) {
@@ -582,11 +932,16 @@ func TestPlanRejectsRepairConflictingWithSymbolicEntry(t *testing.T) {
 		}},
 	}
 
+	reg := &httpmock.Registry{}
+	reg.Register(httpmock.REST("GET", `repos/actions/checkout/tags`), httpmock.JSONResponse([]any{
+		map[string]any{"name": "v4.2.1", "commit": map[string]any{"sha": repairedSHA}},
+	}))
 	_, err := Plan(context.Background(), &checks.Report{
 		Workflows: []checks.WorkflowReport{repair, symbolic},
 	}, PlanOptions{
-		Tagger: new(tag.Lister),
-		Pool:   pinpool.New(2, nil),
+		Tagger:   tag.NewListerForTest(t, reg),
+		Resolver: tagResolver(t, "actions", "checkout", "v4.2.1", repairedSHA),
+		Pool:     pinpool.New(2, nil),
 	})
 
 	require.ErrorContains(t, err, "conflicting planned target actions/checkout@v4.2.1")
@@ -613,6 +968,18 @@ func TestPlanExcludesLoadFailuresFromCommit(t *testing.T) {
 	assert.Equal(t, valid.Path, record.Workflows[0].Path)
 	require.Len(t, record.Entries, 1)
 	assert.Equal(t, blocked.Path, record.Entries[0].Workflows[0])
+}
+
+func TestPlanExcludesBlockingResolverErrorsFromCommit(t *testing.T) {
+	record, err := Plan(context.Background(), &checks.Report{
+		Workflows: []checks.WorkflowReport{{
+			Path:                  ".github/workflows/ci.yml",
+			BlockingResolverError: true,
+		}},
+	}, PlanOptions{Pool: pinpool.New(2, nil)})
+	require.NoError(t, err)
+
+	assert.Empty(t, record.Workflows)
 }
 
 func TestPlanWorkflow_SelfRepositoryDependencyIsNotRewrittenOnFastPath(t *testing.T) {
@@ -691,6 +1058,7 @@ func TestNoNarrow_BareSHA(t *testing.T) {
 	newSlowPathFixtures := func(t *testing.T) (*resolve.Resolver, *tag.Lister, checks.WorkflowReport, *httpmock.Registry) {
 		t.Helper()
 		reg := &httpmock.Registry{}
+		httpmock.NoTagsNamed(reg, "actions", "checkout")
 
 		// GraphQL: resolve the bare-SHA ref to itself.
 		reg.Register(
@@ -797,19 +1165,6 @@ func TestNoNarrow_BareSHA(t *testing.T) {
 			"rewrite map should record the original SHA ref")
 	})
 
-	t.Run("partial scan rejects unrecorded shared action rewrite", func(t *testing.T) {
-		resolver, tagger, wr, _ := newSlowPathFixtures(t, false)
-		wr.SelfActionRefs = append([]parserlock.ActionRef(nil), wr.ActionRefs...)
-
-		_, err := planWorkflow(context.Background(), wr, PlanOptions{
-			Resolver:    resolver,
-			Tagger:      tagger,
-			Pool:        pinpool.New(2, nil),
-			PartialScan: true,
-		}, func(string) {})
-
-		require.ErrorContains(t, err, "shared local action during a partial workflow scan")
-	})
 }
 
 // TestPlanWorkflow_CrossRefTransitiveClosure verifies that a composite at
@@ -932,4 +1287,84 @@ func keys(m map[string]Entry) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// tagResolver is a Resolver whose exact tag lookups answer from tags (name,
+// commit pairs); every other tag or branch name doesn't exist.
+func tagResolver(t *testing.T, owner, repo string, tags ...string) *resolve.Resolver {
+	t.Helper()
+	reg := &httpmock.Registry{}
+	for i := 0; i+1 < len(tags); i += 2 {
+		reg.RegisterReusable(httpmock.REST("GET", `(?i)repos/`+owner+`/`+repo+`/git/ref/tags/`+regexp.QuoteMeta(tags[i])+`$`),
+			httpmock.JSONResponse(httpmock.GitRefResponse("refs/tags/"+tags[i], tags[i+1])))
+	}
+	reg.RegisterReusable(httpmock.REST("GET", `(?i)repos/`+owner+`/`+repo+`/git/ref/`), httpmock.StatusResponse(404))
+	r, err := resolve.New("github.com", pinpool.New(2, nil), resolve.WithTransport(reg))
+	require.NoError(t, err)
+	return r
+}
+
+func TestRespellRewrites(t *testing.T) {
+	upper := "o/a@" + strings.Repeat("A", 40)
+	lower := "o/a@" + strings.Repeat("a", 40)
+	moved := "n/a@" + strings.Repeat("a", 40)
+	tests := map[string]struct {
+		planned  map[string]string
+		required map[string]string
+		want     map[string]string
+		wantReq  map[string]string
+	}{
+		"leaves an unplanned use as written": {
+			planned: map[string]string{},
+			want:    map[string]string{},
+		},
+		"applies the planned rewrite to the source spelling": {
+			planned: map[string]string{lower: "o/a@v1"},
+			want:    map[string]string{lower: "o/a@v1", upper: "o/a@v1"},
+		},
+		"keys a required rewrite by the source spelling": {
+			planned:  map[string]string{lower: moved},
+			required: map[string]string{lower: moved},
+			want:     map[string]string{lower: moved, upper: moved},
+			wantReq:  map[string]string{upper: moved},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			wp := WorkflowPlan{Rewrites: tt.planned, RequiredRewrites: tt.required}
+			respellRewrites(&wp, map[string]string{upper: lower})
+			assert.Equal(t, tt.want, wp.Rewrites)
+			assert.Equal(t, tt.wantReq, wp.RequiredRewrites)
+		})
+	}
+}
+
+func TestMergeMakesCycle(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pm   dep.ParentMap
+		want bool
+	}{
+		"direct edge only becomes a dropped self-edge": {
+			pm: dep.ParentMap{"o/kit@v1.2.3": {"o/kit@v1"}},
+		},
+		"path through another entry": {
+			pm:   dep.ParentMap{"o/mid@v2": {"o/kit@v1"}, "o/kit@v1.2.3": {"o/mid@v2"}},
+			want: true,
+		},
+		"path the other way": {
+			pm:   dep.ParentMap{"o/mid@v2": {"o/kit@v1.2.3"}, "o/kit@v1": {"o/mid@v2"}},
+			want: true,
+		},
+		"owner case differs": {
+			pm:   dep.ParentMap{"o/mid@v2": {"O/Kit@v1"}, "o/kit@v1.2.3": {"o/mid@v2"}},
+			want: true,
+		},
+		"unrelated entries": {
+			pm: dep.ParentMap{"o/mid@v2": {"o/kit@v1"}, "o/leaf@v1": {"o/mid@v2"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, mergeMakesCycle(tc.pm, "o/kit@v1", "o/kit@v1.2.3"))
+		})
+	}
 }

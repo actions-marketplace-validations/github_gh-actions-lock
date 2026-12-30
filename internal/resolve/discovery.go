@@ -5,17 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	parserlock "github.com/github/actions-lockfile/go/pkg/lockfile"
 	"github.com/github/gh-actions-lock/internal/dep"
 	"github.com/github/gh-actions-lock/internal/ghapi"
 	"github.com/github/gh-actions-lock/internal/pinpool"
+	"github.com/github/gh-actions-lock/internal/profile"
+	"github.com/github/gh-actions-lock/internal/uses"
 )
 
-// CompositeLocalPathError is returned when a remote composite action uses a
-// local path (./…) reference in its steps. We cannot resolve transitive
-// dependencies behind such references, so the workflow must be blocked.
+// CompositeLocalPathError reports a `./…` use inside a remote composite. The
+// path names the runner workspace, not the composite's repository, so it is
+// never followed or locked. It is a warning carried on the resolver's error;
+// callers separate it with SplitLocalPaths.
 type CompositeLocalPathError struct {
 	// Parent is the NWO@Ref of the composite action containing the local path.
 	Parent string
@@ -24,14 +28,31 @@ type CompositeLocalPathError struct {
 }
 
 func (e *CompositeLocalPathError) Error() string {
-	return fmt.Sprintf("composite action %s uses local path %q which cannot be resolved for pinning", e.Parent, e.LocalPath)
+	return fmt.Sprintf("composite action %s uses local action %q, which is not followed", e.Parent, e.LocalPath)
 }
 
-// IsCompositeLocalPath reports whether err (or any error in its chain)
-// is a CompositeLocalPathError.
-func IsCompositeLocalPath(err error) bool {
-	var target *CompositeLocalPathError
-	return errors.As(err, &target)
+// SplitLocalPaths separates the CompositeLocalPathErrors joined into err from
+// the errors that remain. rest is nil when only local paths were reported.
+func SplitLocalPaths(err error) (local []*CompositeLocalPathError, rest error) {
+	var others []error
+	var walk func(error)
+	walk = func(err error) {
+		if l, ok := err.(*CompositeLocalPathError); ok {
+			local = append(local, l)
+			return
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, e := range joined.Unwrap() {
+				walk(e)
+			}
+			return
+		}
+		others = append(others, err)
+	}
+	if err != nil {
+		walk(err)
+	}
+	return local, errors.Join(others...)
 }
 
 // InvalidSelfRepositoryRefError is returned when a fetched composite carries
@@ -52,14 +73,74 @@ func IsInvalidSelfRepositoryRef(err error) bool {
 	return errors.As(err, &target)
 }
 
+// MalformedNestedRefError is returned when a fetched composite's `uses:`
+// names a remote action the parser can't accept. It is never skipped: the
+// composite's dependencies would be locked without it.
+type MalformedNestedRefError struct {
+	Parent string
+	Ref    string
+}
+
+func (e *MalformedNestedRefError) Error() string {
+	return fmt.Sprintf("composite action %s: %s", e.Parent, uses.Classify(e.Ref, uses.Step).Err())
+}
+
 // selfRepositoryPrefix marks a `$/…` self repository action inside a composite's
 // nested uses. Kept local to avoid importing the workflowfile package into the
 // resolver; the sibling detection here is a plain prefix check.
 const selfRepositoryPrefix = "$/"
 
-type resolutionRequest struct {
-	ref      parserlock.ActionRef
-	fetchRef string
+// NestedUse is an action to read: Ref as written, read at FetchRef when set.
+type NestedUse struct {
+	Ref      parserlock.ActionRef
+	FetchRef string
+}
+
+// CompositeUses returns the actions a composite's manifest uses, and the
+// uses that must block rather than be skipped. `./…` uses are skipped and
+// reported as CompositeLocalPathError. parent is the composite at
+// its commit. A manifest that isn't a composite uses nothing.
+func CompositeUses(parent dep.Dependency, yml string) ([]NestedUse, error) {
+	meta, err := parserlock.ParseActionMeta(yml)
+	if err != nil || meta.Execution != parserlock.ExecComposite {
+		return nil, nil
+	}
+	parentKey := parent.Key()
+	var out []NestedUse
+	var errs error
+	for _, rawUse := range meta.NestedUses {
+		use := strings.TrimSpace(rawUse)
+		if strings.HasPrefix(use, "./") {
+			errs = errors.Join(errs, &CompositeLocalPathError{Parent: parentKey, LocalPath: use})
+			continue
+		}
+		if strings.HasPrefix(use, selfRepositoryPrefix) {
+			if strings.Contains(use, "@") {
+				errs = errors.Join(errs, &InvalidSelfRepositoryRefError{Parent: parentKey, Ref: use})
+				continue
+			}
+			// `$/…` inside a composite is a same-tarball self repository reference:
+			// it resolves within THIS composite's own repo at its own
+			// resolved SHA (the parent repo, not the workflow-run repo).
+			// Retain the logical ref for lockfile identity while fetching
+			// the sibling action file from the immutable parent commit.
+			owner, repo := parent.OwnerRepo()
+			out = append(out, NestedUse{
+				Ref:      parserlock.ActionRef{Owner: owner, Repo: repo, Path: strings.TrimPrefix(use, selfRepositoryPrefix), Ref: parent.Ref},
+				FetchRef: parent.SHA,
+			})
+			continue
+		}
+		c := uses.Classify(use, uses.Step)
+		if c.Kind == uses.Invalid {
+			errs = errors.Join(errs, &MalformedNestedRefError{Parent: parentKey, Ref: use})
+		}
+		if c.Kind != uses.Action || c.Action.Owner == "" {
+			continue
+		}
+		out = append(out, NestedUse{Ref: c.Action})
+	}
+	return out, errs
 }
 
 // LatestRef returns the highest stable tag for an action repository.
@@ -109,9 +190,9 @@ func (r *Resolver) ResolveAllRecursive(ctx context.Context, refs []parserlock.Ac
 	var allDeps []dep.Dependency
 	parentMap := make(dep.ParentMap)
 
-	pending := make([]resolutionRequest, len(refs))
+	pending := make([]NestedUse, len(refs))
 	for i, ref := range refs {
-		pending[i] = resolutionRequest{ref: ref}
+		pending[i] = NestedUse{Ref: ref}
 	}
 	depth := 0
 
@@ -153,9 +234,9 @@ func (r *Resolver) ResolveAllRecursive(ctx context.Context, refs []parserlock.Ac
 			return allDeps, parentMap, fmt.Errorf("composite action recursion exceeded max depth %d", r.MaxRecursionDepth)
 		}
 
-		var toResolve []resolutionRequest
+		var toResolve []NestedUse
 		for _, request := range pending {
-			key := cacheKey(request.ref)
+			key := cacheKey(request.Ref)
 			if !seen[key] {
 				seen[key] = true
 				toResolve = append(toResolve, request)
@@ -170,6 +251,19 @@ func (r *Resolver) ResolveAllRecursive(ctx context.Context, refs []parserlock.Ac
 		var actionYMLs []string
 		var err error
 		deps, actionYMLs, err = r.resolveWithActionYMLParallel(ctx, toResolve, depth, &resolveDone, &resolveTotal)
+		// A remote composite's `uses:` can't be rewritten here, and the
+		// runner looks it up as written, so keep the name it uses. Nor can
+		// Dependabot's, which reads back only actions.lock, or an in-repo
+		// action file's.
+		for i := range deps {
+			if len(deps[i].OriginalRefs) == 0 {
+				continue
+			}
+			if depth > 0 || ghapi.DependabotProxy() || r.keepsWrittenName(deps[i].OriginalRefs[0], deps[i].NWO) {
+				deps[i].NWO = deps[i].OriginalRefs[0].NWO()
+				deps[i].OriginalRefs = nil
+			}
+		}
 		// Keep partial results: per-ref failures are surfaced via err, but
 		// successful resolutions in `deps` should not be discarded — downstream
 		// renderers degrade gracefully per-ref instead of marking everything
@@ -180,17 +274,15 @@ func (r *Resolver) ResolveAllRecursive(ctx context.Context, refs []parserlock.Ac
 			resolveErr = errors.Join(resolveErr, err)
 		}
 
-		var nextPending []resolutionRequest
+		var nextPending []NestedUse
 		for i := range deps {
 			yml := actionYMLs[i]
 			if yml == "" {
 				continue
 			}
 
-			meta, parseErr := parserlock.ParseActionMeta(yml)
-			if parseErr != nil || meta.Execution != parserlock.ExecComposite {
-				continue
-			}
+			nested, err := CompositeUses(deps[i], yml)
+			resolveErr = errors.Join(resolveErr, err)
 
 			// parentMap is keyed at runner-download granularity (NWO@Ref =
 			// Dependency.Key()). BFS traversal above is path-aware via
@@ -198,50 +290,8 @@ func (r *Resolver) ResolveAllRecursive(ctx context.Context, refs []parserlock.Ac
 			// but the recorded edges flatten subpaths back into one node
 			// per tarball — same model the runner uses.
 			parentKey := deps[i].Key()
-			for _, rawUse := range meta.NestedUses {
-				use := strings.TrimSpace(rawUse)
-				if strings.HasPrefix(use, "./") {
-					resolveErr = errors.Join(resolveErr, &CompositeLocalPathError{
-						Parent:    parentKey,
-						LocalPath: use,
-					})
-					continue
-				}
-				var request resolutionRequest
-				if strings.HasPrefix(use, selfRepositoryPrefix) {
-					if strings.Contains(use, "@") {
-						resolveErr = errors.Join(resolveErr, &InvalidSelfRepositoryRefError{
-							Parent: parentKey,
-							Ref:    use,
-						})
-						continue
-					}
-					// `$/…` inside a composite is a same-tarball self repository reference:
-					// it resolves within THIS composite's own repo at its own
-					// resolved SHA (the parent repo, not the workflow-run repo).
-					// Retain the logical ref for lockfile identity while fetching
-					// the sibling action file from the immutable parent commit.
-					owner, repo := deps[i].OwnerRepo()
-					request = resolutionRequest{
-						ref: parserlock.ActionRef{
-							Owner: owner,
-							Repo:  repo,
-							Path:  strings.TrimPrefix(use, selfRepositoryPrefix),
-							Ref:   deps[i].Ref,
-						},
-						fetchRef: deps[i].SHA,
-					}
-				} else {
-					actionRef := parserlock.ParseActionRef(use)
-					if actionRef == nil {
-						continue
-					}
-					request = resolutionRequest{ref: *actionRef}
-				}
-				actionRef := request.ref
-				if actionRef.Owner == "" {
-					continue
-				}
+			for _, request := range nested {
+				actionRef := request.Ref
 				childKey := actionRef.NWO() + "@" + actionRef.Ref
 				// Same-tarball edge: a composite whose `uses:` names another
 				// subpath in its own repo+ref. At runner-download granularity
@@ -288,7 +338,7 @@ func (r *Resolver) ResolveAllRecursive(ctx context.Context, refs []parserlock.Ac
 // resolveDone and resolveTotal are rolling counters owned by ResolveAllRecursive
 // that span every BFS depth, so a single non-jumping progress bar can cover
 // direct + transitive resolution as one phase.
-func (r *Resolver) resolveWithActionYMLParallel(ctx context.Context, refs []resolutionRequest, depth int, resolveDone, resolveTotal *atomic.Int64) ([]dep.Dependency, []string, error) {
+func (r *Resolver) resolveWithActionYMLParallel(ctx context.Context, refs []NestedUse, depth int, resolveDone, resolveTotal *atomic.Int64) ([]dep.Dependency, []string, error) {
 	type resolveResult struct {
 		dep dep.Dependency
 		yml string
@@ -298,8 +348,15 @@ func (r *Resolver) resolveWithActionYMLParallel(ctx context.Context, refs []reso
 
 	var uncachedIdx []int
 	for i, request := range refs {
-		if entry, ok := r.cache.Get(cacheKey(request.ref)); ok {
-			results[i] = resolveResult{dep: entry.dep, yml: entry.actionYML, ok: true}
+		if entry, ok := r.cache.Get(cacheKey(request.Ref)); ok {
+			d := entry.dep
+			// The cache folds owner/repo case, but parentMap is keyed by the
+			// spelling the composite wrote. Answer under that spelling so a
+			// lockfile-seeded (lowercased) entry still finds its parent.
+			if want := request.Ref.NWO(); d.NWO != want && strings.EqualFold(d.NWO, want) {
+				d.NWO = want
+			}
+			results[i] = resolveResult{dep: d, yml: entry.actionYML, ok: true}
 		} else {
 			uncachedIdx = append(uncachedIdx, i)
 		}
@@ -354,23 +411,29 @@ func (r *Resolver) resolveWithActionYMLParallel(ctx context.Context, refs []reso
 		}
 		for j, idx := range span {
 			request := refs[idx]
-			fetchRef := request.fetchRef
+			fetchRef := request.FetchRef
 			if fetchRef == "" {
-				fetchRef = request.ref.Ref
+				fetchRef = request.Ref.Ref
 			}
 			b.idxs[j] = idx
 			b.reqs[j] = ghapi.ActionFileRequest{
-				Owner: request.ref.Owner, Repo: request.ref.Repo,
-				Path: request.ref.Path, Ref: fetchRef,
+				Owner: request.Ref.Owner, Repo: request.Ref.Repo,
+				Path: request.Ref.Path, Ref: fetchRef,
 			}
 		}
 		batches = append(batches, b)
 	}
 
+	// The pool keeps only the first failing batch; collect every batch's
+	// errors so a 404 in one batch can't hide a 5xx in another.
+	var (
+		batchMu   sync.Mutex
+		batchErrs []error
+	)
 	poolErr := pinpool.RunTyped(r.Pool, ctx, "",
 		batches,
 		func(b actionBatch) string {
-			head := refs[b.idxs[0]].ref
+			head := refs[b.idxs[0]].Ref
 			label := "resolving " + head.NWO() + "@" + head.Ref
 			if len(b.idxs) > 1 {
 				label = fmt.Sprintf("%s (+%d more)", label, len(b.idxs)-1)
@@ -381,13 +444,17 @@ func (r *Resolver) resolveWithActionYMLParallel(ctx context.Context, refs []reso
 			res := r.gh.ResolveActionFiles(ctx, b.reqs)
 			var errs []error
 			for j, idx := range b.idxs {
-				ref := refs[idx].ref
+				ref := refs[idx].Ref
 				if j < len(res) && res[j].Err == nil {
 					d := dep.Dependency{
-						NWO:  res[j].Owner + "/" + res[j].Repo,
-						Path: res[j].Path,
-						Ref:  ref.Ref,
-						SHA:  res[j].CommitOID,
+						Hostname: res[j].Hostname,
+						NWO:      res[j].Owner + "/" + res[j].Repo,
+						Path:     res[j].Path,
+						Ref:      ref.Ref,
+						SHA:      res[j].CommitOID,
+					}
+					if res[j].OriginalNWO != "" {
+						d.OriginalRefs = []parserlock.ActionRef{ref}
 					}
 					r.cache.Put(cacheKey(ref), resolvedEntry{dep: d, actionYML: res[j].ActionYML})
 					results[idx] = resolveResult{dep: d, yml: res[j].ActionYML, ok: true}
@@ -397,12 +464,60 @@ func (r *Resolver) resolveWithActionYMLParallel(ctx context.Context, refs []reso
 				done := resolveDone.Add(1)
 				r.FireResolveProgress(int(done), int(resolveTotal.Load()))
 			}
-			return errors.Join(errs...)
+			err := errors.Join(errs...)
+			if err != nil {
+				batchMu.Lock()
+				batchErrs = append(batchErrs, err)
+				batchMu.Unlock()
+			}
+			return err
 		},
 	)
+	if len(batchErrs) > 0 {
+		poolErr = errors.Join(batchErrs...)
+	}
 
 	deps, ymls := flatten()
 	return deps, ymls, poolErr
+}
+
+// Locked manifests are read in small batches, a few at a time: GraphQL
+// latency grows with the aliases in one query. Behind the Dependabot proxy,
+// where retries are patient, they are batched as resolution batches them.
+const (
+	manifestBatchSize   = 4
+	manifestConcurrency = 4
+)
+
+func manifestBatching(pool *pinpool.Pool) (int, *pinpool.Pool) {
+	if ghapi.DependabotProxy() {
+		return batchActionFileSize, pool
+	}
+	if pool.Workers > manifestConcurrency {
+		pool = &pinpool.Pool{Workers: manifestConcurrency, Reporter: pool.Reporter}
+	}
+	return manifestBatchSize, pool
+}
+
+// ReadManifests reads action.yml at each request's Ref. Results align with
+// reqs and are not cached.
+func (r *Resolver) ReadManifests(ctx context.Context, reqs []ghapi.ActionFileRequest) []ghapi.ActionFileResult {
+	out := make([]ghapi.ActionFileResult, len(reqs))
+	ctx = profile.WithGraphQLLabel(ctx, "manifests")
+	size, pool := manifestBatching(r.Pool)
+	var starts []int
+	for s := 0; s < len(reqs); s += size {
+		starts = append(starts, s)
+	}
+	_ = pinpool.RunTyped(pool, ctx, "", starts,
+		func(int) string { return "reading locked manifests" },
+		func(ctx context.Context, _ int, s int) error {
+			end := min(s+size, len(reqs))
+			copy(out[s:end], r.gh.ResolveActionFiles(ctx, reqs[s:end]))
+			return nil
+		},
+	)
+	return out
 }
 
 // selectLatestTag returns the highest semver tag from a list of tag names.

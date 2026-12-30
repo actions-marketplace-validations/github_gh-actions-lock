@@ -15,9 +15,13 @@ func TestCategoryStringsAreFrozen(t *testing.T) {
 		{ShaAsRef, "sha-as-ref"},
 		{RefChanged, "ref-changed"},
 		{RefMoved, "ref-moved"},
+		{TagCommitMismatch, "tag-commit-mismatch"},
 		{Stale, "stale"},
 		{MisleadingSHA, "misleading-sha"},
 		{UnreachablePin, "unreachable-pin"},
+		{RepoRenamed, "repo-renamed"},
+		{RepoReplaced, "repo-replaced"},
+		{RepoUnavailable, "repo-unavailable"},
 		{Valid, "valid"},
 		{RunOnly, "run-only"},
 		{AncestryUnknown, "ancestry-unknown"},
@@ -30,6 +34,10 @@ func TestCategoryStringsAreFrozen(t *testing.T) {
 		{InvalidSelfRepositoryRef, "invalid-self-repository-ref"},
 		{FreshTag, "fresh-tag"},
 		{CooldownConfigIgnored, "cooldown-config-ignored"},
+		{IncompleteLockfile, "incomplete-lockfile"},
+		{ContainerImage, "container-image"},
+		{MissingRef, "ref-missing"},
+		{InvalidWorkflow, "invalid-workflow"},
 	}
 	for _, c := range cases {
 		if string(c.got) != c.want {
@@ -49,12 +57,12 @@ func TestCategoryIsInconclusive(t *testing.T) {
 		}
 	}
 	blocking := []Category{
-		NotPinned, ShaAsRef, RefChanged, RefMoved, Stale,
-		MisleadingSHA, UnreachablePin,
+		NotPinned, ShaAsRef, RefChanged, RefMoved, TagCommitMismatch, Stale,
+		MisleadingSHA, UnreachablePin, RepoRenamed, RepoReplaced, RepoUnavailable,
 		Valid, RunOnly, OnboardingRequired, VersionRef, LocalAction,
 		StaleWorkflow,
 		SelfRepositoryAction, InvalidSelfRepositoryRef,
-		FreshTag, CooldownConfigIgnored,
+		FreshTag, CooldownConfigIgnored, IncompleteLockfile, ContainerImage,
 	}
 	for _, c := range blocking {
 		if c.IsInconclusive() {
